@@ -32,7 +32,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Intel image: the arm64 pool ran out twice on 2026-12-17 ("not acquired by Runner"). The app is built for iphoneos either way.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       # Release event or dispatch with a tag: only vX.Y.Z tags may get an IPA (never a tag such as `latest`); runs before the build to fail fast.
