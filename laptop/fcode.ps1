@@ -423,9 +423,9 @@ function Invoke-Sync {
   if ($fetchFail) { 1 } else { 0 }
 }
 
-# fcode ipa: tai ban FCode moi nhat (release `latest` cua brooklyn96/fcoding) ve de keo vao Sideloadly.
+# fcode ipa: tai ban FCode moi nhat (release `latest` cua lkquoc2101/fcoding) ve de keo vao Sideloadly.
 # De test: FCODE_IPA_TAG doi ten tag.
-$IpaRepo = Get-Cfg 'ipaRepo' 'brooklyn96/fcoding'
+$IpaRepo = (Get-Cfg 'ipaRepo' 'lkquoc2101/fcoding') -replace '\Abrooklyn96/fcoding\z', 'lkquoc2101/fcoding'   # may da cai: install.ps1 da ghi gia tri cu vao config, coi nhu repo moi
 $IpaDir = Join-Path $env:USERPROFILE 'Downloads'
 # loi cho nguoi dung: dong 1 la cau tieng Viet de hieu, dong 2 ngan la chi tiet ky thuat
 function Write-IpaError([string]$Msg, $Detail) {

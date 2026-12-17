@@ -44,7 +44,7 @@ Tính năng chính:
 - **Phiên mới bằng nút +**: chọn chương trình và dự án, luôn tạo phiên mới.
 - Ghép máy bằng **mã 6 số**, không có mật khẩu; iPhone mới ghép thêm được bằng **mã QR** (`fcode-pair --qr`, hoặc `fcode pair` trên laptop).
 - Lệnh **`fcode`** trên laptop Windows: vào phiên, `fcode add` (thêm dự án GitHub vào box), `fcode pair`, cài bằng một dòng lệnh.
-- Box **tự cập nhật** omp, Claude Code và Codex mỗi 6 giờ, không làm hỏng phiên đang mở.
+- Box **tự cập nhật** Claude Code và Codex mỗi 6 giờ, không làm hỏng phiên đang mở.
 - **Gửi ảnh trong chat** (v1.3.3): chụp ảnh hoặc chọn ảnh từ thư viện rồi gửi cho trợ lý ([xem mục 7](#gửi-ảnh-trong-chat)).
 - **Laptop tự đồng bộ khi mở agent** (v1.3.3): bật một lần bằng `fcode moc bat` ([xem mục 8](#tự-đồng-bộ-khi-mở-agent-fcode-moc)).
 - **Chép chữ và dán ảnh từ laptop**: kéo chuột là chép vào clipboard laptop, **Alt+V** dán ảnh từ clipboard laptop vào phiên, **Ctrl+V** vẫn dán chữ; cần Windows Terminal ([xem mục 8](#chép-chữ-và-dán-ảnh-từ-laptop)).
@@ -77,7 +77,7 @@ Cần trên box: **Node 22** và **tmux**. Các chương trình bạn muốn dù
 Lấy mã nguồn về box rồi chạy script cài đặt:
 
 ```sh
-git clone https://github.com/brooklyn96/fcoding.git
+git clone https://github.com/lkquoc2101/fcoding.git
 cd fcoding
 bash install.sh
 ```
@@ -88,7 +88,7 @@ Script `install.sh` làm các việc sau, và chạy lại nhiều lần vẫn a
 2. Tạo thư mục cấu hình `/data/home/.fcoding` (quyền 700).
 3. Lần cài đầu: tạo `config.json` với một khóa bí mật ngẫu nhiên và danh sách dự án **trống** (không có dự án mẫu). Thêm dự án của bạn theo mục "Danh sách dự án" bên dưới.
 4. Cài lệnh `~/.local/bin/fcode-pair` (dùng để lấy mã ghép máy, xem [mục 6](#6-ghép-iphone-với-box)) và `~/.local/bin/fcode-new` (tạo phiên mới như nút "+" trong app: `fcode-new --projects`, `fcode-new --harnesses`, `fcode-new <dự án> <harness>`; chỉ in tên phiên, trùng tên thì thêm `-2`, `-3`…).
-5. Cài bộ tự cập nhật omp, Claude Code, Codex (timer chạy mỗi 6 giờ; cần `sudo` không mật khẩu, thiếu thì chỉ cảnh báo và việc cài vẫn tiếp tục). Chi tiết trong [`box/README.md`](../box/README.md).
+5. Cài bộ tự cập nhật Claude Code, Codex (timer chạy mỗi 6 giờ; cần `sudo` không mật khẩu, thiếu thì chỉ cảnh báo và việc cài vẫn tiếp tục). Chi tiết trong [`box/README.md`](../box/README.md).
 6. Tạo dịch vụ systemd của người dùng tên **`fcoding`**, bật chạy cùng hệ thống, tự chạy lại khi lỗi, rồi khởi động ngay. Cổng mặc định là **7681**.
 
 **Cập nhật:** vào thư mục `fcoding`, chạy `git pull` rồi `bash install.sh` lại (script khởi động lại dịch vụ). Từ v1.3.4, khi cập nhật `fcode` ở laptop, hãy cập nhật server trên box như vậy (tốt nhất là cập nhật box trước). Dù box chạy server bản nào, trước khi gỡ dòng ghi chú của mình trong `.git/info/exclude` của một dự án, fcode trên box luôn bảo đảm trong thư mục `.fcode` của dự án đó và của mọi dự án khác trong `config.json` của box dùng chung file `.git/info/exclude` đó (worktree của cùng một kho, hoặc dự án là thư mục con của kho) có file `.gitignore` chỉ gồm dòng `*` (tạo thư mục `.fcode` nếu chưa có, đúng thư mục server mới dùng để chứa ảnh; file đó nếu có nội dung khác thì được thay bằng đúng dòng `*`, giống như server mới làm; không đi qua liên kết, và nếu `.fcode` hoặc file đó ở một dự án nào trong số đó là liên kết, hoặc git trên box không trả lời, thì fcode chưa gỡ, lần sau thử lại); lý do: nếu box vẫn chạy server bản 1.3.3 thì nhờ file này ảnh gửi từ app vẫn được giấu khỏi git, kể cả khi dòng `/.fcode/` mà server cũ thêm bị mất trong lúc gỡ. Vì thế thư mục `.fcode` có thể xuất hiện trong một dự án chưa từng nhận ảnh, kể cả dự án khác dùng chung file `.git/info/exclude`; git không hiện nó. Cập nhật server trên box vẫn là cách nên làm: server mới không ghi vào `.git/info/exclude` nữa. Sau khi cập nhật, hãy đóng rồi mở lại các phiên đang mở, vì phiên mở từ trước bản này chưa có `GH_TOKEN`. Khi token đổi: phiên mới mở dùng token mới ngay, phiên đã mở vẫn giữ token cũ cho tới khi bạn đóng (vuốt trái -> Đóng) rồi mở lại.
@@ -200,7 +200,7 @@ Máy chủ không tự tạo thư mục chứa socket; thư mục phải có s�
    ```
    `flush_interval -1` giữ cho luồng màn hình (SSE) chạy liên tục. Chạy `sudo caddy validate --config /etc/caddy/Caddyfile` để kiểm tra, **chưa nạp lại** Caddy.
 3. Thêm vào `config.json` (giữ nguyên quyền 600): `"socket": "/run/fcoding/fcoding.sock"`. Đường dẫn phải tuyệt đối và ngắn hơn 100 byte. Khóa này chỉ có tác dụng sau khi khởi động lại dịch vụ.
-4. Nạp lại Caddy trước, rồi mới khởi động lại FCode: `sudo systemctl reload caddy && systemctl --user restart fcoding`. Thứ tự này quan trọng: nếu FCode dừng trước thì cổng 7681 trống trong khi Caddy vẫn gửi yêu cầu tới đó, và một người dùng khác chiếm được cổng sẽ nhận cookie phiên. Với thứ tự trên, Caddy đã trỏ vào socket chưa tồn tại nên trong vài giây địa chỉ công khai báo lỗi 502 thật sự và không có gì được gửi tới cổng 7681. (Cấu hình `"socket"` chỉ được đọc lúc khởi động; tự nạp lại `config.json` khi đang chạy không đổi nó.)
+4. Nạp lại Caddy trước, rồi mới khởi động lại FCode: `sudo systemctl reload caddy && systemctl --user restart fcoding`. Thứ tự này quan trọng: nếu FCode dừng trước thì cổng 7681 trống trong khi Caddy vẫn gửi yêu cầu tới đó, và một người dùng khác chiếm được cổng sẽ nhận cookie phiên. Với thứ tự trên, Caddy đã trỏ vào socket chưa tồn tại nên trong vài giây địa chỉ công khai báo lỗi 502 thật sự và không có gì được gửi tới cổng 7681. Nếu nạp lại Caddy bị lỗi, hãy xóa dòng `"socket"` khỏi `config.json` ngay, rồi mới tìm nguyên nhân. (Cấu hình `"socket"` chỉ được đọc lúc khởi động; tự nạp lại `config.json` khi đang chạy không đổi nó.)
 5. Kiểm tra: `journalctl --user -u fcoding -n 5` có dòng `fcoding listening on unix:/run/fcoding/fcoding.sock`; `curl --unix-socket /run/fcoding/fcoding.sock http://localhost/` in `fcoding ok`; `ss -ltn | grep 7681` không ra gì; địa chỉ công khai mở được như trước.
 
 Quay lại cổng TCP, theo thứ tự ngược lại (FCode trước, Caddy sau): xóa dòng `"socket"` khỏi `config.json`, trả dòng `reverse_proxy` trong Caddyfile về cổng 7681 và chạy `sudo caddy validate --config /etc/caddy/Caddyfile` (chưa nạp lại). Rồi khởi động lại FCode và chờ dòng log của chính lần khởi động này:
@@ -215,7 +215,7 @@ FCode không có trên App Store. Bạn cài app bằng **Sideloadly** trên má
 
 ### Tải file cài đặt
 
-1. Vào trang GitHub của dự án (`github.com/brooklyn96/fcoding`), bấm **Releases**.
+1. Vào trang GitHub của dự án (`github.com/lkquoc2101/fcoding`), bấm **Releases**.
 2. Chọn bản **FCode (bản mới nhất)** (nhãn `latest`) và tải file **`fcode.ipa`** về máy tính.
 
 File này do GitHub Actions tự dựng lại mỗi khi nhánh `main` thay đổi phần ứng dụng iOS, nên tải lại là có bản mới.
@@ -731,7 +731,7 @@ Cần biết:
 Mở **Windows PowerShell**: bấm nút **Start**, gõ `PowerShell`, bấm Enter (không cần chạy bằng quyền admin). Rồi dán đúng một dòng này và bấm Enter:
 
 ```powershell
-irm https://raw.githubusercontent.com/brooklyn96/fcoding/main/laptop/install.ps1 | iex
+irm https://raw.githubusercontent.com/lkquoc2101/fcoding/main/laptop/install.ps1 | iex
 ```
 
 Lệnh cài sẽ lần lượt làm các việc sau, mỗi việc một dòng trên màn hình:
@@ -776,14 +776,14 @@ Muốn dùng tên khác `oracle`, đặt tên đó vào khóa `host` của `%USE
 {
   "host": "oracle",
   "syncRepos": ["C:/Users/ten-ban/code/du-an-1", "C:/Users/ten-ban/code/du-an-2"],
-  "ipaRepo": "brooklyn96/fcoding",
+  "ipaRepo": "lkquoc2101/fcoding",
   "ipaTag": "latest"
 }
 ```
 
 - `host`: tên ssh (trong `~/.ssh/config`) của box mà `fcode` sẽ vào (mặc định `oracle`).
 - `syncRepos`: các thư mục trên máy mà `fcode sync` cập nhật. Viết dấu gạch chéo `/` giữa các thư mục (hoặc gấp đôi dấu `\`), mỗi thư mục trong dấu ngoặc kép, cách nhau bằng dấu phẩy. Để trống `[]` nếu chưa dùng.
-- `ipaRepo`, `ipaTag`: nơi `fcode ipa` lấy file cài app iPhone. Thường không cần đổi.
+- `ipaRepo`, `ipaTag`: nơi `fcode ipa` lấy file cài app iPhone. Thường không cần đổi. Dự án đã chuyển sang `lkquoc2101/fcoding`; file cấu hình cũ ghi `brooklyn96/fcoding` vẫn chạy bình thường (`fcode ipa` hiểu đó là địa chỉ mới), nhưng bản `fcode` cũ trên máy chỉ được thay bằng bản mới khi bạn chạy lại lệnh cài ở trên.
 
 File này chỉ do bạn sửa; lệnh cài không bao giờ ghi đè nó. Danh sách đầy đủ các lệnh: gõ `fcode help`.
 

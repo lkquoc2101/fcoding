@@ -81,6 +81,21 @@ T 'box: a dry run without the test hook only prints the check and runs no ssh' {
   Eq (SshLog $w).Count 0 'the fake ssh was not used'
 }
 
+T 'config: a fresh install writes ipaRepo lkquoc2101/fcoding' {
+  $w = New-World
+  $r = Invoke-Install $w
+  $c = Get-Content -Raw -LiteralPath (Join-Path $w.U '.fcode\config.json') | ConvertFrom-Json
+  Eq $c.ipaRepo 'lkquoc2101/fcoding' ('fresh config: ' + $r.Out)
+}
+T 'config: an existing config (old ipaRepo) is kept as it is' {
+  $w = New-World
+  [void](New-Item -ItemType Directory -Path (Join-Path $w.U '.fcode') -Force)
+  $old = '{"host":"oracle","syncRepos":[],"ipaRepo":"brooklyn96/fcoding","ipaTag":"latest"}'
+  [IO.File]::WriteAllText((Join-Path $w.U '.fcode\config.json'), $old, $utf8)
+  [void](Invoke-Install $w)
+  Eq ([IO.File]::ReadAllText((Join-Path $w.U '.fcode\config.json'))) $old 'config untouched'
+}
+
 try { Remove-Item -LiteralPath "HKCU:\$envKey" -Recurse -ErrorAction SilentlyContinue } catch { }
 Set-Location $env:TEMP
 Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
