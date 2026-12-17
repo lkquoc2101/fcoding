@@ -200,10 +200,14 @@ Máy chủ không tự tạo thư mục chứa socket; thư mục phải có s�
    ```
    `flush_interval -1` giữ cho luồng màn hình (SSE) chạy liên tục. Chạy `sudo caddy validate --config /etc/caddy/Caddyfile` để kiểm tra, **chưa nạp lại** Caddy.
 3. Thêm vào `config.json` (giữ nguyên quyền 600): `"socket": "/run/fcoding/fcoding.sock"`. Đường dẫn phải tuyệt đối và ngắn hơn 100 byte. Khóa này chỉ có tác dụng sau khi khởi động lại dịch vụ.
-4. Khởi động lại rồi nạp lại Caddy ngay sau đó: `systemctl --user restart fcoding && sudo systemctl reload caddy`. Giữa hai lệnh, địa chỉ công khai báo lỗi 502 trong vài giây.
+4. Nạp lại Caddy trước, rồi mới khởi động lại FCode: `sudo systemctl reload caddy && systemctl --user restart fcoding`. Thứ tự này quan trọng: nếu FCode dừng trước thì cổng 7681 trống trong khi Caddy vẫn gửi yêu cầu tới đó, và một người dùng khác chiếm được cổng sẽ nhận cookie phiên. Với thứ tự trên, Caddy đã trỏ vào socket chưa tồn tại nên trong vài giây địa chỉ công khai báo lỗi 502 thật sự và không có gì được gửi tới cổng 7681. (Cấu hình `"socket"` chỉ được đọc lúc khởi động; tự nạp lại `config.json` khi đang chạy không đổi nó.)
 5. Kiểm tra: `journalctl --user -u fcoding -n 5` có dòng `fcoding listening on unix:/run/fcoding/fcoding.sock`; `curl --unix-socket /run/fcoding/fcoding.sock http://localhost/` in `fcoding ok`; `ss -ltn | grep 7681` không ra gì; địa chỉ công khai mở được như trước.
 
-Quay lại cổng TCP: xóa dòng `"socket"` khỏi `config.json`, trả dòng `reverse_proxy` trong Caddyfile về cổng 7681, rồi `systemctl --user restart fcoding && sudo systemctl reload caddy`. Thư mục `/run/fcoding` để nguyên cũng không sao. Khi `"socket"` có mặt, lệnh `fcode add` kiểm tra máy chủ qua socket đó thay vì cổng.
+Quay lại cổng TCP, theo thứ tự ngược lại (FCode trước, Caddy sau): xóa dòng `"socket"` khỏi `config.json`, trả dòng `reverse_proxy` trong Caddyfile về cổng 7681 và chạy `sudo caddy validate --config /etc/caddy/Caddyfile` (chưa nạp lại). Rồi khởi động lại FCode và chờ dòng log của chính lần khởi động này:
+   ```
+   t=$(date '+%F %T'); systemctl --user restart fcoding; sleep 5; journalctl --user -u fcoding --since "$t" | grep 'fcoding listening on 0.0.0.0:7681'
+   ```
+   Chỉ khi lệnh in ra dòng `fcoding listening on 0.0.0.0:7681` (FCode đã giữ cổng) mới chạy `sudo systemctl reload caddy`. Không ra dòng nào thì **không** nạp lại Caddy (cổng có thể đang bị người khác giữ; xem `journalctl --user -u fcoding -n 20`). Trong lúc chờ, Caddy vẫn trỏ vào socket nên cổng 7681 chưa nhận yêu cầu nào. Thư mục `/run/fcoding` để nguyên cũng không sao. Khi `"socket"` có mặt, lệnh `fcode add` kiểm tra máy chủ qua socket đó thay vì cổng.
 
 ## 5. Cài app lên iPhone bằng Sideloadly
 

@@ -2084,6 +2084,24 @@ test('socket: a stale socket is replaced', async (t) => {
   } finally { await app.close().catch(() => {}); w.done(); }
 });
 
+test('socket: a live listener on the path makes the second server fail (file left alone); the first keeps answering', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld();
+  const first = w.mk();
+  const second = w.mk();
+  try {
+    assert.equal(await first.listen(), w.sock);
+    const ino = fs.lstatSync(w.sock).ino;
+    await assert.rejects(second.listen(), /socket in use/);
+    assert.equal(fs.lstatSync(w.sock).ino, ino); // not unlinked, not replaced
+    assert.equal((await w.get('/')).text, 'fcoding ok');
+    await second.close(); // the loser never bound: it must not take the winner's socket with it
+    assert.equal((await w.get('/')).text, 'fcoding ok');
+    await first.close();
+    assert.ok(!fs.existsSync(w.sock));
+  } finally { await first.close().catch(() => {}); await second.close().catch(() => {}); w.done(); }
+});
+
 test('socket: a regular file at the path is refused and left alone; no admin.sock is opened', async (t) => {
   if (process.platform === 'win32') return t.skip('unix sockets');
   const w = sockWorld();

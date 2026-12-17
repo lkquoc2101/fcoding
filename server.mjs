@@ -2564,9 +2564,17 @@ export function createApp(opts = {}) {
   server.requestTimeout = uploadRequestMs; // the outer bound (120 s); every request is cut at bodyMs by ctx.cut unless the upload route has been admitted
   server.headersTimeout = Math.min(10000, uploadRequestMs);
   // config.json "socket": the HTTP server listens on that unix socket and on no TCP port, so no other local user can take the port while we restart.
-  // The owner makes the parent directory (tmpfiles.d, setgid group); this never does. Only the instance-lock holder gets here: an old socket is ours to replace.
-  let boundSocket = null; // the socket this app listens on; close removes it
-  function prepareSocket(file) {
+  // The owner makes the parent directory (tmpfiles.d, setgid group); this never does.
+  // The instance lock covers admin.sock (it lives in the config dir), not this path: a second server on another config dir could share it, so an old socket
+  // is replaced only when nothing accepts a connection on it. close() needs no cleanup: libuv unlinks the path.
+  const socketInUse = (file) => new Promise((resolve) => { // true unless the connection is refused (a stale file) or the file is gone; a timeout counts as in use
+    const s = net.connect(file);
+    const done = (v) => { clearTimeout(timer); s.destroy(); resolve(v); };
+    const timer = setTimeout(() => done(true), 1000);
+    s.once('connect', () => done(true));
+    s.once('error', (e) => done(e.code !== 'ECONNREFUSED' && e.code !== 'ENOENT'));
+  });
+  async function prepareSocket(file) {
     if (process.platform === 'win32') throw new Error('config.json: socket is not supported on Windows');
     const dir = path.dirname(file);
     let st = null;
@@ -2575,14 +2583,15 @@ export function createApp(opts = {}) {
     try { st = fs.lstatSync(file); } catch { st = null; }
     if (st) {
       if (!st.isSocket()) throw new Error(`unsafe socket path (not a socket): ${file}`);
-      fs.unlinkSync(file);
+      if (await socketInUse(file)) throw new Error(`socket in use (another server answers there): ${file}`);
+      try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     }
   }
   const listen = async (port = Number(process.env.PC_PORT) || cfg.port || 7681, host = '0.0.0.0') => {
     const sockFile = cfg.socket; // read once: a config change of "socket" needs a restart
     if (sockFile) {
       if (process.env.PC_PORT) log('PC_PORT ignored: config.json socket is set');
-      prepareSocket(sockFile);
+      await prepareSocket(sockFile);
     }
     await listenAdmin();
     try {
@@ -2592,7 +2601,7 @@ export function createApp(opts = {}) {
         const old = process.umask(0o117); // the socket is born 660
         try { server.listen(sockFile, () => resolve(sockFile)); } finally { process.umask(old); }
       });
-      if (sockFile) { fs.chmodSync(sockFile, 0o660); boundSocket = sockFile; }
+      if (sockFile) fs.chmodSync(sockFile, 0o660);
       startWarm();
       return bound;
     } catch (e) { adminServer.close(); throw e; }
@@ -2603,10 +2612,7 @@ export function createApp(opts = {}) {
     for (const abort of [...addStops]) abort();
     return Promise.all([
       new Promise((resolve) => {
-        server.close(() => {
-          if (boundSocket) { try { if (fs.lstatSync(boundSocket).isSocket()) fs.unlinkSync(boundSocket); } catch {} boundSocket = null; }
-          resolve();
-        });
+        server.close(() => resolve());
         server.closeAllConnections();
       }),
       new Promise((resolve) => (adminServer.listening ? adminServer.close(() => resolve()) : resolve())),

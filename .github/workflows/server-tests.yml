@@ -37,3 +37,5 @@ jobs:
           node-version: 22
       # The server tests use a fake tmux (test/fake-tmux.mjs) and need no extra package; the real-tmux case skips itself when tmux is absent.
       - run: node --test test/server.test.mjs
+      # box/fcode-add.sh run for real: needs bash, git, python3, flock, ssh-keygen (all on ubuntu-latest); it skips itself where one is missing.
+      - run: node --test test/fcode-add.test.mjs
