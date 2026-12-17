@@ -77,7 +77,7 @@ Cần trên box: **Node 22** và **tmux**. Các chương trình bạn muốn dù
 Lấy mã nguồn về box rồi chạy script cài đặt:
 
 ```sh
-git clone https://github.com/brooklyn96/fcoding.git
+git clone https://github.com/lkquoc2101/fcoding.git
 cd fcoding
 bash install.sh
 ```
@@ -215,7 +215,7 @@ FCode không có trên App Store. Bạn cài app bằng **Sideloadly** trên má
 
 ### Tải file cài đặt
 
-1. Vào trang GitHub của dự án (`github.com/brooklyn96/fcoding`), bấm **Releases**.
+1. Vào trang GitHub của dự án (`github.com/lkquoc2101/fcoding`), bấm **Releases**.
 2. Chọn bản **FCode (bản mới nhất)** (nhãn `latest`) và tải file **`fcode.ipa`** về máy tính.
 
 File này do GitHub Actions tự dựng lại mỗi khi nhánh `main` thay đổi phần ứng dụng iOS, nên tải lại là có bản mới.
@@ -731,7 +731,7 @@ Cần biết:
 Mở **Windows PowerShell**: bấm nút **Start**, gõ `PowerShell`, bấm Enter (không cần chạy bằng quyền admin). Rồi dán đúng một dòng này và bấm Enter:
 
 ```powershell
-irm https://raw.githubusercontent.com/brooklyn96/fcoding/main/laptop/install.ps1 | iex
+irm https://raw.githubusercontent.com/lkquoc2101/fcoding/main/laptop/install.ps1 | iex
 ```
 
 Lệnh cài sẽ lần lượt làm các việc sau, mỗi việc một dòng trên màn hình:
@@ -776,14 +776,14 @@ Muốn dùng tên khác `oracle`, đặt tên đó vào khóa `host` của `%USE
 {
   "host": "oracle",
   "syncRepos": ["C:/Users/ten-ban/code/du-an-1", "C:/Users/ten-ban/code/du-an-2"],
-  "ipaRepo": "brooklyn96/fcoding",
+  "ipaRepo": "lkquoc2101/fcoding",
   "ipaTag": "latest"
 }
 ```
 
 - `host`: tên ssh (trong `~/.ssh/config`) của box mà `fcode` sẽ vào (mặc định `oracle`).
 - `syncRepos`: các thư mục trên máy mà `fcode sync` cập nhật. Viết dấu gạch chéo `/` giữa các thư mục (hoặc gấp đôi dấu `\`), mỗi thư mục trong dấu ngoặc kép, cách nhau bằng dấu phẩy. Để trống `[]` nếu chưa dùng.
-- `ipaRepo`, `ipaTag`: nơi `fcode ipa` lấy file cài app iPhone. Thường không cần đổi.
+- `ipaRepo`, `ipaTag`: nơi `fcode ipa` lấy file cài app iPhone. Thường không cần đổi. Dự án đã chuyển sang `lkquoc2101/fcoding`; file cấu hình cũ ghi `brooklyn96/fcoding` vẫn chạy bình thường (`fcode ipa` hiểu đó là địa chỉ mới), nhưng bản `fcode` cũ trên máy chỉ được thay bằng bản mới khi bạn chạy lại lệnh cài ở trên.
 
 File này chỉ do bạn sửa; lệnh cài không bao giờ ghi đè nó. Danh sách đầy đủ các lệnh: gõ `fcode help`.
 

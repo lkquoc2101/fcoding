@@ -1,7 +1,7 @@
 # FCode: install the `fcode` command on a Windows machine (Windows PowerShell 5.1 or PowerShell 7, no admin needed).
 #
 #   From a clone:  powershell -ExecutionPolicy Bypass -File .\laptop\install.ps1
-#   One-liner:     irm https://raw.githubusercontent.com/brooklyn96/fcoding/main/laptop/install.ps1 | iex
+#   One-liner:     irm https://raw.githubusercontent.com/lkquoc2101/fcoding/main/laptop/install.ps1 | iex
 #
 # Safe to run again: anything already in place is left alone.
 #
@@ -26,7 +26,7 @@
 function Invoke-FcodeInstall {
     $ErrorActionPreference = 'Continue'
     $ProgressPreference = 'SilentlyContinue'
-    $rawBase = 'https://raw.githubusercontent.com/brooklyn96/fcoding/main/laptop'
+    $rawBase = 'https://raw.githubusercontent.com/lkquoc2101/fcoding/main/laptop'
     $dry = $env:FCODE_INSTALL_DRYRUN -eq '1'
     $hide = @(([string]$env:FCODE_INSTALL_HIDE) -split ',' | Where-Object { $_ })
     $envKey = if ($env:FCODE_INSTALL_ENVKEY) { $env:FCODE_INSTALL_ENVKEY } else { 'Environment' }
@@ -207,7 +207,7 @@ function Invoke-FcodeInstall {
 
     # ---------- 2. config ----------
     if (-not (Test-Path -LiteralPath $cfgFile)) {
-        $json = "{`n  `"host`": `"oracle`",`n  `"syncRepos`": [],`n  `"ipaRepo`": `"brooklyn96/fcoding`",`n  `"ipaTag`": `"latest`"`n}`n"
+        $json = "{`n  `"host`": `"oracle`",`n  `"syncRepos`": [],`n  `"ipaRepo`": `"lkquoc2101/fcoding`",`n  `"ipaTag`": `"latest`"`n}`n"
         $null = New-Item -ItemType Directory -Path $cfgDir -Force
         [IO.File]::WriteAllText($cfgFile, $json, (New-Object Text.UTF8Encoding $false))
         Say '\u2713 \u0110\u00e3 t\u1ea1o file c\u1ea5u h\u00ecnh {0}' $cfgFile
