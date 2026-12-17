@@ -259,6 +259,8 @@ export function parseConfig(text) {
   const projects = c.projects ?? {};
   if (typeof projects !== 'object' || projects === null || Array.isArray(projects)) throw new Error('config.json: projects must be an object');
   if (c.port !== undefined && !(Number.isInteger(c.port) && c.port > 0 && c.port < 65536)) throw new Error('config.json: port invalid');
+  // socket: an absolute unix socket path. When set, the HTTP server listens there and on no TCP port (see listen). 100 bytes: sun_path holds 108
+  if (c.socket !== undefined && !(typeof c.socket === 'string' && c.socket.startsWith('/') && !c.socket.endsWith('/') && !c.socket.includes('\0') && Buffer.byteLength(c.socket) < 100)) throw new Error('config.json: socket invalid (want an absolute path under 100 bytes)');
   // publicUrl: the https origin of the published port; the pairing links are built from it and from nothing in a request
   let publicUrl;
   if (c.publicUrl !== undefined) {
@@ -290,7 +292,7 @@ export function parseConfig(text) {
       if (ok.length) harnessArgs[p] = Object.fromEntries(ok);
     }
   }
-  return { secret: Buffer.from(s, 'base64'), port: c.port, projects, publicUrl, publicOrigin, timeZone, projectNames, harnessArgs };
+  return { secret: Buffer.from(s, 'base64'), port: c.port, socket: c.socket, projects, publicUrl, publicOrigin, timeZone, projectNames, harnessArgs };
 }
 // devices.json: {secretTag, devices:[{id, name, keyHash, createdAt}]}; invalid -> throw (no content in the message)
 export function parseDevices(text) {
@@ -2561,10 +2563,36 @@ export function createApp(opts = {}) {
   });
   server.requestTimeout = uploadRequestMs; // the outer bound (120 s); every request is cut at bodyMs by ctx.cut unless the upload route has been admitted
   server.headersTimeout = Math.min(10000, uploadRequestMs);
+  // config.json "socket": the HTTP server listens on that unix socket and on no TCP port, so no other local user can take the port while we restart.
+  // The owner makes the parent directory (tmpfiles.d, setgid group); this never does. Only the instance-lock holder gets here: an old socket is ours to replace.
+  let boundSocket = null; // the socket this app listens on; close removes it
+  function prepareSocket(file) {
+    if (process.platform === 'win32') throw new Error('config.json: socket is not supported on Windows');
+    const dir = path.dirname(file);
+    let st = null;
+    try { st = fs.statSync(dir); } catch {}
+    if (!st?.isDirectory()) throw new Error(`socket directory missing: ${dir}`);
+    try { st = fs.lstatSync(file); } catch { st = null; }
+    if (st) {
+      if (!st.isSocket()) throw new Error(`unsafe socket path (not a socket): ${file}`);
+      fs.unlinkSync(file);
+    }
+  }
   const listen = async (port = Number(process.env.PC_PORT) || cfg.port || 7681, host = '0.0.0.0') => {
+    const sockFile = cfg.socket; // read once: a config change of "socket" needs a restart
+    if (sockFile) {
+      if (process.env.PC_PORT) log('PC_PORT ignored: config.json socket is set');
+      prepareSocket(sockFile);
+    }
     await listenAdmin();
     try {
-      const bound = await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, () => resolve(server.address().port)); });
+      const bound = await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        if (!sockFile) return server.listen(port, host, () => resolve(server.address().port));
+        const old = process.umask(0o117); // the socket is born 660
+        try { server.listen(sockFile, () => resolve(sockFile)); } finally { process.umask(old); }
+      });
+      if (sockFile) { fs.chmodSync(sockFile, 0o660); boundSocket = sockFile; }
       startWarm();
       return bound;
     } catch (e) { adminServer.close(); throw e; }
@@ -2574,7 +2602,13 @@ export function createApp(opts = {}) {
     clearInterval(warmTimer); warmTimer = null;
     for (const abort of [...addStops]) abort();
     return Promise.all([
-      new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }),
+      new Promise((resolve) => {
+        server.close(() => {
+          if (boundSocket) { try { if (fs.lstatSync(boundSocket).isSocket()) fs.unlinkSync(boundSocket); } catch {} boundSocket = null; }
+          resolve();
+        });
+        server.closeAllConnections();
+      }),
       new Promise((resolve) => (adminServer.listening ? adminServer.close(() => resolve()) : resolve())),
     ]);
   };
@@ -2735,9 +2769,9 @@ async function main() {
   const app = createApp({ configDir: dir });
   // a stop or restart of the service (SIGTERM) ends the running add jobs cleanly (their clones are removed) before the process goes
   for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { setTimeout(() => process.exit(0), 5000).unref(); app.close().catch(() => {}).finally(() => process.exit(0)); });
-  const port = await app.listen();
+  const bound = await app.listen(); // a TCP port, or the unix socket path when config.json sets "socket"
   void lock; // held until the process exits
-  console.log(`fcoding listening on 0.0.0.0:${port}`);
+  console.log(typeof bound === 'string' ? `fcoding listening on unix:${bound}` : `fcoding listening on 0.0.0.0:${bound}`);
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((e) => { console.error(e.message); process.exit(1); });

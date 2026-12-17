@@ -1416,6 +1416,33 @@ test('add 2: a full add against an origin whose main has a workflow reading secr
   }
 });
 
+// the config reload nudge of the V_SERVER step: curl logs its arguments here
+function curlLog(e) {
+  const log = path.join(e.root, 'curl.log');
+  fs.writeFileSync(path.join(e.bin, 'curl'), `#!/bin/sh\necho "$*" >>${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+  return () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []);
+}
+function emptyOrigin(e) {
+  const remote = path.join(e.gh, 'o', 'r.git');
+  fs.mkdirSync(remote, { recursive: true });
+  sh('git', ['init', '-q', '--bare', '-b', 'main', remote], e);
+}
+
+test('config reload nudge: config.json "socket" -> curl --unix-socket <path> http://localhost/api/overview; without it the TCP call as before', { skip }, () => {
+  for (const socket of ['/run/fcoding/fcoding.sock', undefined]) {
+    const e = world('true');
+    try {
+      const calls = curlLog(e);
+      emptyOrigin(e);
+      if (socket) fs.writeFileSync(e.cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(e.cfg, 'utf8')), socket }), { mode: 0o600 });
+      const r = run(e, 'o/r', 'r');
+      assert.equal(r.code, 0, r.stdout + r.stderr);
+      assert.ok(r.codes.includes('V_SERVER_OK'), r.stdout);
+      assert.deepEqual(calls(), [socket ? `-s -o /dev/null -m 5 --unix-socket ${socket} http://localhost/api/overview` : '-s -o /dev/null -m 5 http://127.0.0.1:7681/api/overview']);
+    } finally { done(e); }
+  }
+});
+
 test('add 2: a full add against an origin with no commits: exit 0, V_EMPTY_REPO, probe branch deleted', { skip }, () => {
   const e = world('true');
   try {

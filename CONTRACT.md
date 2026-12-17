@@ -8,7 +8,7 @@ Files (one owner each):
 - test/server.test.mjs — Owner: sonnet-executor.
 - install.sh (box install + systemd --user unit) — Owner: sonnet-executor.
 
-Runtime on the box: /data/home/fcoding/server.mjs. Config dir /data/home/.fcoding/ (mode 700): config.json (mode 600) holds { passwordHash (scrypt, salt, N/r/p), cookieSecret, projects: {name: absDir}, port: 7681 }. `node server.mjs --set-password` reads a password from stdin (or generates a random 24-char one and prints it ONCE) and writes the hash. Listen 0.0.0.0:7681 (only reachable through the instabox proxy).
+Runtime on the box: /data/home/fcoding/server.mjs. Config dir /data/home/.fcoding/ (mode 700): config.json (mode 600) holds { passwordHash (scrypt, salt, N/r/p), cookieSecret, projects: {name: absDir}, port: 7681 }. `node server.mjs --set-password` reads a password from stdin (or generates a random 24-char one and prints it ONCE) and writes the hash. Listen 0.0.0.0:7681 (only reachable through the instabox proxy); or, when config.json has an optional absolute `socket` path (under 100 bytes), only that unix socket (mode 660, no TCP port; `port` and PC_PORT ignored).
 
 Security invariants (must hold; Astra High reviews them):
 S1 Every route except GET /, /index.html, /manifest.webmanifest, /icon.svg, POST /api/login requires a valid session cookie.
