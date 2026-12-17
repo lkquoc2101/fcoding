@@ -125,7 +125,7 @@ Các dự án hiện trong app nằm trong `config.json`, mục `projects`. Sau 
 ```
 
 - Tên dự án nên gồm chữ thường, số và dấu gạch ngang (tên này được dùng để đặt tên phiên, ví dụ `web-claude`).
-- Máy chủ tự đọc lại file sau khi bạn lưu, không cần khởi động lại (riêng `port` chỉ có tác dụng sau khi khởi động lại dịch vụ). Nếu file bị lỗi cú pháp, máy chủ giữ cấu hình cũ cho tới khi bạn sửa đúng.
+- Máy chủ tự đọc lại file sau khi bạn lưu, không cần khởi động lại (riêng `port` và `socket` chỉ có tác dụng sau khi khởi động lại dịch vụ). Nếu file bị lỗi cú pháp, máy chủ giữ cấu hình cũ cho tới khi bạn sửa đúng.
 - Mỗi phiên mới chạy trong thư mục của dự án đã chọn.
 - Muốn một dự án luôn khởi động `omp`, `claude` hoặc `codex` kèm cờ riêng, thêm mục `harnessArgs` vào `config.json`, ví dụ `"harnessArgs": { "fcoding": { "omp": ["--tools=read,write,edit,task,wait,todo", "--model=anthropic/claude-fable-5-2:high"] } }`. Cờ được thêm sau tên công cụ ở mọi cách mở phiên (nút "+", mở dự án, `fcode-new`, và "Tiếp tục" phiên omp: `omp -r <id>` rồi các cờ). Dự án và công cụ khác giữ nguyên. Mỗi cờ có dạng `--tên` hoặc `--tên=giá-trị` (giá trị chỉ gồm chữ, số và `_ . , : / @ + -`, không có dấu cách), tối đa 16 cờ cho mỗi công cụ. Dự án không có trong `projects`, công cụ khác `omp`/`claude`/`codex`, hoặc cờ sai thì mục đó bị bỏ qua và máy chủ ghi một dòng vào nhật ký lỗi; phần còn lại vẫn dùng. Phiên đang chạy không đổi, chỉ phiên mở sau khi lưu file mới có cờ.
 
@@ -184,6 +184,30 @@ https://fcode-quoc.duckdns.org
 (Trên máy Oracle hiện tại, Caddy, tên miền DuckDNS và tường lửa đã được dựng sẵn khi tạo máy, không cần làm thêm gì khi cài FCode. Với một máy mới, cần dựng một Caddy chuyển HTTPS cổng 443 vào cổng 7681 trước.) Hãy chép địa chỉ này, bạn sẽ nhập nó vào app ở bước ghép máy. Để kiểm tra, mở địa chỉ trong trình duyệt: nếu thấy dòng chữ `fcoding ok` là máy chủ đang chạy.
 
 Địa chỉ công khai thì ai biết cũng mở được trang đó, nhưng mọi chức năng khác đều cần iPhone đã ghép (xem [mục 9](#9-bảo-mật)).
+
+### Chuyển sang unix socket (tùy chọn, chặn người dùng khác trên máy chiếm cổng 7681)
+
+Mặc định máy chủ nghe cổng TCP 7681. Khi dịch vụ khởi động lại, trong lúc đó một người dùng khác trên cùng máy có thể mở cổng 7681 trước và nhận yêu cầu (cả cookie phiên của chủ máy) mà Caddy gửi tới. Nếu `config.json` có khóa `"socket"`, máy chủ nghe trên một file socket unix và **không mở cổng TCP nào**; biến `PC_PORT` và khóa `port` bị bỏ qua (máy chủ ghi một dòng `PC_PORT ignored` nếu `PC_PORT` có đặt). Không đặt `"socket"` thì mọi thứ giữ nguyên như trước.
+
+Máy chủ không tự tạo thư mục chứa socket; thư mục phải có sẵn (nếu thiếu, máy chủ báo `socket directory missing` rồi thoát). Socket có quyền 660, nhóm lấy từ thư mục (setgid), nên Caddy (nhóm `caddy`) kết nối được còn người khác thì không. Các bước, theo đúng thứ tự (chạy trên box, tài khoản có sudo):
+
+1. Tạo thư mục `/run/fcoding` và để systemd tạo lại nó mỗi lần khởi động máy: `sudo install -m 644 box/fcoding-tmpfiles.conf /etc/tmpfiles.d/fcoding.conf && sudo systemd-tmpfiles --create /etc/tmpfiles.d/fcoding.conf`. Kiểm tra: `ls -ld /run/fcoding` phải ra `drwxr-s--- quoc caddy`. (Nếu tài khoản chạy FCode không phải `quoc`, sửa tên đó trong file trước khi cài.)
+2. Sửa Caddyfile: thay dòng `reverse_proxy 127.0.0.1:7681` (hoặc dòng cũ trỏ vào cổng 7681) bằng:
+   ```
+   reverse_proxy unix//run/fcoding/fcoding.sock {
+       flush_interval -1
+   }
+   ```
+   `flush_interval -1` giữ cho luồng màn hình (SSE) chạy liên tục. Chạy `sudo caddy validate --config /etc/caddy/Caddyfile` để kiểm tra, **chưa nạp lại** Caddy.
+3. Thêm vào `config.json` (giữ nguyên quyền 600): `"socket": "/run/fcoding/fcoding.sock"`. Đường dẫn phải tuyệt đối và ngắn hơn 100 byte. Khóa này chỉ có tác dụng sau khi khởi động lại dịch vụ.
+4. Nạp lại Caddy trước, rồi mới khởi động lại FCode: `sudo systemctl reload caddy && systemctl --user restart fcoding`. Thứ tự này quan trọng: nếu FCode dừng trước thì cổng 7681 trống trong khi Caddy vẫn gửi yêu cầu tới đó, và một người dùng khác chiếm được cổng sẽ nhận cookie phiên. Với thứ tự trên, Caddy đã trỏ vào socket chưa tồn tại nên trong vài giây địa chỉ công khai báo lỗi 502 thật sự và không có gì được gửi tới cổng 7681. (Cấu hình `"socket"` chỉ được đọc lúc khởi động; tự nạp lại `config.json` khi đang chạy không đổi nó.)
+5. Kiểm tra: `journalctl --user -u fcoding -n 5` có dòng `fcoding listening on unix:/run/fcoding/fcoding.sock`; `curl --unix-socket /run/fcoding/fcoding.sock http://localhost/` in `fcoding ok`; `ss -ltn | grep 7681` không ra gì; địa chỉ công khai mở được như trước.
+
+Quay lại cổng TCP, theo thứ tự ngược lại (FCode trước, Caddy sau): xóa dòng `"socket"` khỏi `config.json`, trả dòng `reverse_proxy` trong Caddyfile về cổng 7681 và chạy `sudo caddy validate --config /etc/caddy/Caddyfile` (chưa nạp lại). Rồi khởi động lại FCode và chờ dòng log của chính lần khởi động này:
+   ```
+   t=$(date '+%F %T'); systemctl --user restart fcoding; sleep 5; journalctl --user -u fcoding --since "$t" | grep 'fcoding listening on 0.0.0.0:7681'
+   ```
+   Chỉ khi lệnh in ra dòng `fcoding listening on 0.0.0.0:7681` (FCode đã giữ cổng) mới chạy `sudo systemctl reload caddy`. Không ra dòng nào thì **không** nạp lại Caddy (cổng có thể đang bị người khác giữ; xem `journalctl --user -u fcoding -n 20`). Trong lúc chờ, Caddy vẫn trỏ vào socket nên cổng 7681 chưa nhận yêu cầu nào. Thư mục `/run/fcoding` để nguyên cũng không sao. Khi `"socket"` có mặt, lệnh `fcode add` kiểm tra máy chủ qua socket đó thay vì cổng.
 
 ## 5. Cài app lên iPhone bằng Sideloadly
 

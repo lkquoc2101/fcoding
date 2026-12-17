@@ -447,7 +447,10 @@ sys.exit(0 if v == d and os.path.isabs(v) and os.path.isdir(v) and oct(os.stat(c
 PY
 then
   cport="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('port',''))" "$cfg" 2>/dev/null)"
-  [ -n "$cport" ] && curl -s -o /dev/null -m 5 "http://127.0.0.1:$cport/api/overview" </dev/null   # keo server nap lai config (401 la binh thuong)
+  csock="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('socket') or '')" "$cfg" 2>/dev/null)"
+  # keo server nap lai config (401 la binh thuong); config co "socket" thi server khong nghe cong TCP
+  if [ -n "$csock" ]; then curl -s -o /dev/null -m 5 --unix-socket "$csock" http://localhost/api/overview </dev/null
+  elif [ -n "$cport" ]; then curl -s -o /dev/null -m 5 "http://127.0.0.1:$cport/api/overview" </dev/null; fi
   sleep 1
   bad="$(journalctl --user -u fcoding --since '-2min' --no-pager 2>/dev/null | grep -c 'config reload failed')"
   if [ "${bad:-0}" -eq 0 ]; then say V_SERVER_OK; else say V_SERVER_BAD; fail=1; fi

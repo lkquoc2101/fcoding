@@ -2021,6 +2021,140 @@ test('admin.sock: mode 600, a stale socket is replaced, a non-socket is refused'
   } finally { await c.app.close().catch(() => {}); fs.rmSync(c.root, { recursive: true, force: true }); }
 });
 
+// ---------- config.json "socket": the HTTP server on a unix socket, on no TCP port ----------
+test('config.json socket: absolute, no NUL, under 100 bytes; unset stays unset', () => {
+  const base = { cookieSecret: Buffer.alloc(32, 7).toString('base64'), projects: {}, port: 7681 };
+  const parse = (extra) => parseConfig(JSON.stringify({ ...base, ...extra }));
+  assert.equal(parse({}).socket, undefined);
+  assert.equal(parse({ socket: '/run/fcoding/fcoding.sock' }).socket, '/run/fcoding/fcoding.sock');
+  assert.equal(parse({ socket: '/' + 'x'.repeat(98) }).socket.length, 99);
+  for (const bad of ['', 'fcoding.sock', 'run/fcoding.sock', '/run/fcoding/', '/run/a\0b', '/' + 'x'.repeat(99), 7, null, ['/a']]) {
+    assert.throws(() => parse({ socket: bad }), /config\.json: socket invalid/, JSON.stringify(bad));
+  }
+});
+
+// a world with config.json "socket" set; the app is built by hand (boot() reads the listen result as a TCP port)
+function sockWorld(opts = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-sock-'));
+  const configDir = path.join(root, 'cfg'); fs.mkdirSync(configDir);
+  const runDir = path.join(root, 'run'); if (!opts.noRunDir) fs.mkdirSync(runDir);
+  const sock = path.join(runDir, 'fcoding.sock');
+  fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ cookieSecret: Buffer.alloc(32, 7).toString('base64'), projects: { alpha: ABS }, port: 7681, socket: sock }));
+  fs.mkdirSync(path.join(root, 'fake')); process.env.FAKE_TMUX_DIR = path.join(root, 'fake');
+  const logs = [];
+  const mk = () => createApp({ configDir, tmux: [process.execPath, FAKE], log: (l) => logs.push(l), gitSync: null, warmTickMs: 0, spendRoots: {} });
+  const get = (p = '/') => new Promise((resolve, reject) => {
+    const r = http.request({ socketPath: sock, method: 'GET', path: p }, (res) => { let t = ''; res.on('data', (d) => { t += d; }); res.on('end', () => resolve({ status: res.statusCode, text: t })); });
+    r.on('error', reject); r.end();
+  });
+  return { root, configDir, runDir, sock, logs, mk, get, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+test('socket: listens on the unix socket and answers, mode 660, no TCP port (PC_PORT ignored, logged), close removes it', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld();
+  const app = w.mk();
+  const pcPort = await freePort();
+  process.env.PC_PORT = String(pcPort);
+  try {
+    assert.equal(await app.listen(), w.sock); // the socket path, not a port number
+    assert.ok(fs.lstatSync(w.sock).isSocket());
+    assert.equal(fs.statSync(w.sock).mode & 0o777, 0o660);
+    assert.equal(app.server.address(), w.sock);
+    assert.deepEqual(await w.get('/'), { status: 200, text: 'fcoding ok' });
+    assert.equal((await w.get('/api/overview')).status, 401);
+    assert.ok(w.logs.some((l) => /PC_PORT ignored/.test(l)), w.logs.join('|'));
+    await new Promise((resolve, reject) => { const s = net.connect(pcPort, '127.0.0.1'); s.on('connect', () => { s.destroy(); reject(new Error('a TCP listener exists')); }); s.on('error', (e) => (e.code === 'ECONNREFUSED' ? resolve() : reject(e))); });
+    await app.close();
+    assert.ok(!fs.existsSync(w.sock));
+  } finally { delete process.env.PC_PORT; await app.close().catch(() => {}); w.done(); }
+});
+
+test('socket: a stale socket is replaced', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld();
+  const app = w.mk();
+  try {
+    // a server that died hard leaves its socket behind
+    const k = spawnSync(process.execPath, ['-e', `require('net').createServer().listen(${JSON.stringify(w.sock)}, () => process.kill(process.pid, 'SIGKILL'))`]);
+    assert.equal(k.signal, 'SIGKILL');
+    assert.ok(fs.lstatSync(w.sock).isSocket());
+    assert.equal(await app.listen(), w.sock);
+    assert.equal((await w.get('/')).text, 'fcoding ok');
+  } finally { await app.close().catch(() => {}); w.done(); }
+});
+
+test('socket: a live listener on the path makes the second server fail (file left alone); the first keeps answering', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld();
+  const first = w.mk();
+  const second = w.mk();
+  try {
+    assert.equal(await first.listen(), w.sock);
+    const ino = fs.lstatSync(w.sock).ino;
+    await assert.rejects(second.listen(), /socket in use/);
+    assert.equal(fs.lstatSync(w.sock).ino, ino); // not unlinked, not replaced
+    assert.equal((await w.get('/')).text, 'fcoding ok');
+    await second.close(); // the loser never bound: it must not take the winner's socket with it
+    assert.equal((await w.get('/')).text, 'fcoding ok');
+    await first.close();
+    assert.ok(!fs.existsSync(w.sock));
+  } finally { await first.close().catch(() => {}); await second.close().catch(() => {}); w.done(); }
+});
+
+test('socket: a regular file at the path is refused and left alone; no admin.sock is opened', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld();
+  const app = w.mk();
+  try {
+    fs.writeFileSync(w.sock, 'not a socket');
+    await assert.rejects(app.listen(), /not a socket/);
+    assert.equal(fs.readFileSync(w.sock, 'utf8'), 'not a socket');
+    assert.ok(!fs.existsSync(adminPath(w.configDir)));
+    await app.close(); // closing the app that never listened must not delete the file either
+    assert.equal(fs.readFileSync(w.sock, 'utf8'), 'not a socket');
+  } finally { await app.close().catch(() => {}); w.done(); }
+});
+
+test('socket: a missing parent directory is refused and never created', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld({ noRunDir: true });
+  const app = w.mk();
+  try {
+    await assert.rejects(app.listen(), /socket directory missing/);
+    assert.ok(!fs.existsSync(w.runDir));
+  } finally { await app.close().catch(() => {}); w.done(); }
+});
+
+test('socket: the real server prints the socket path, serves it, and removes it on SIGTERM', async (t) => {
+  if (process.platform === 'win32') return t.skip('unix sockets');
+  const w = sockWorld();
+  const child = spawn(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: w.configDir, PC_PORT: '0', PC_TMUX: JSON.stringify([process.execPath, FAKE]) }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  try {
+    await new Promise((resolve, reject) => {
+      child.stdout.on('data', (d) => { out += d; if (out.includes('fcoding listening')) resolve(); });
+      child.on('exit', () => reject(new Error(`exited: ${err}`)));
+    });
+    assert.equal(out.trim().split('\n').pop(), `fcoding listening on unix:${w.sock}`);
+    assert.equal((await w.get('/')).text, 'fcoding ok');
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    await exited;
+    assert.ok(!fs.existsSync(w.sock));
+  } finally { child.kill('SIGKILL'); w.done(); }
+});
+
+test('config.json without socket: still a TCP port, and no socket file is made', async () => {
+  const c = await boot();
+  try {
+    assert.equal(typeof c.port, 'number');
+    assert.equal(c.app.server.address().port, c.port);
+    assert.equal((await c.req('GET', '/')).text, 'fcoding ok');
+  } finally { await c.close(); }
+});
+
 test('CLI: --pair, --devices and --revoke exit 1 when the server is not running', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-cli-'));
   try {

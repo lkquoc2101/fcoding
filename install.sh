@@ -128,9 +128,14 @@ systemctl --user daemon-reload
 systemctl --user enable fcoding.service
 systemctl --user restart fcoding.service
 
+# where it listens: the unix socket when config.json has "socket", else port 7681
+LISTEN="port 7681"
+SOCK="$(node -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).socket; if (typeof s === "string") process.stdout.write(s); } catch {}' "$CFG/config.json")"
+[ -n "$SOCK" ] && LISTEN="unix socket $SOCK"
+
 cat <<MSG
 
-fcoding installed and running (port 7681).
+fcoding installed and running ($LISTEN).
 Pair a phone (no password): run on the box
   fcode-pair "iPhone"
 and type the 6-digit code into the app within 120 s. One code per issuer (the command, each paired phone), 3 at most; running it again replaces the command's own code.
