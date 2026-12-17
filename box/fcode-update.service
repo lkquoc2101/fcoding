@@ -1,5 +1,5 @@
 [Unit]
-Description=Update coding harnesses (omp, claude, codex)
+Description=Update coding harnesses (claude, codex)
 
 [Service]
 Type=oneshot

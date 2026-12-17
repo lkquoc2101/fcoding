@@ -1,6 +1,6 @@
-## Tự động cập nhật omp, claude, codex
+## Tự động cập nhật claude, codex
 
-Một timer chạy dưới quyền người dùng (systemd user unit, cần `loginctl enable-linger`) cập nhật 3 công cụ (omp, claude, codex) mỗi 6 giờ. Việc cập nhật **không bao giờ sửa file đang chạy**, nên phiên đang mở không bị hỏng và không cần kiểm tra "công cụ có đang chạy không".
+Một timer chạy dưới quyền người dùng (systemd user unit, cần `loginctl enable-linger`) cập nhật 2 công cụ (claude, codex) mỗi 6 giờ. Việc cập nhật **không bao giờ sửa file đang chạy**, nên phiên đang mở không bị hỏng và không cần kiểm tra "công cụ có đang chạy không".
 
 Cài (chạy lại nhiều lần cũng an toàn):
 
