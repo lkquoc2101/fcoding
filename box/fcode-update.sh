@@ -21,7 +21,7 @@ export LC_ALL=C NO_UPDATE_NOTIFIER=1 npm_config_update_notifier=false
 STATE="${FCODE_UPDATE_STATE:-$HOME/.local/state/fcode-update}"
 LOG="$STATE/log"
 STATUS="$STATE/status.json"
-ALL="omp claude codex"
+ALL="claude codex"
 ROOT="${FCODE_TOOLS_ROOT:-/opt/fcode-tools}" # versioned installs
 BINDIR="${FCODE_BINDIR:-/usr/local/bin}"      # where the bin symlinks live
 NM="${FCODE_UPDATE_NM:-}"                     # old global npm root (migration source), set in main
