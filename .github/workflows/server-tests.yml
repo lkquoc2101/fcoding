@@ -10,6 +10,7 @@ on:
       - "install.sh"
       - "package*.json"
       - ".github/workflows/server-tests.yml"
+      - ".github/workflows/flex-probe.yml"
   pull_request:
     paths:
       - "server.mjs"
@@ -18,6 +19,7 @@ on:
       - "install.sh"
       - "package*.json"
       - ".github/workflows/server-tests.yml"
+      - ".github/workflows/flex-probe.yml"
 
 permissions:
   contents: read
@@ -28,14 +30,18 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # GitHub hosted, unless the repository variable CI_ON is "ours" and the code is our own: a push to this repository, or a pull request whose head is a
+    # branch of this repository. A pull request from a fork, or one whose head repository is gone, always runs hosted. test/server.test.mjs checks every case.
+    runs-on: ${{ vars.CI_ON == 'ours' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'oracle-flex' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      # The server tests use a fake tmux (test/fake-tmux.mjs) and need no extra package; the real-tmux case skips itself when tmux is absent.
+      # The server tests use a fake tmux (test/fake-tmux.mjs) and need no extra package. Without a real tmux on the machine one test skips itself: "rename with real tmux".
       - run: node --test test/server.test.mjs
-      # box/fcode-add.sh run for real: needs bash, git, python3, flock, ssh-keygen (all on ubuntu-latest); it skips itself where one is missing.
+      # box/fcode-add.sh run for real: needs bash, git, python3, flock, ssh-keygen (all on ubuntu-24.04); it skips itself where one is missing.
       - run: node --test test/fcode-add.test.mjs
