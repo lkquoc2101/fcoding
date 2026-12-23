@@ -52,20 +52,20 @@ globalThis.setTimeout = (fn, ms, ...a) => heldTimer('once', ms, () => fn(...a)) 
 globalThis.setInterval = (fn, ms, ...a) => heldTimer('every', ms, () => fn(...a)) ?? realTime.setInterval(fn, ms, ...a);
 globalThis.clearTimeout = stopTimer(realTime.clearTimeout);
 globalThis.clearInterval = stopTimer(realTime.clearInterval);
-// the timeouts of child processes: in the hand when the test holds that number, else never under LIMIT (the program's 5 s for one tmux call are
+// the timeouts of child processes: in the hand when the test holds that number, else never under twice LIMIT (the program's 5 s for one tmux call are
 // too short for a fake that starts on a loaded machine). ran: every execFile, `done` once its answer has been handled
 const ran = [];
 childProcess.execFile = (file, args, opts, cb) => {
   const e = { line: args.join(' '), done: false };
   const cut = opts.timeout ? heldTimer('once', opts.timeout, () => child.kill()) : null;
-  const child = realTime.execFile(file, args, { ...opts, timeout: cut || !opts.timeout ? 0 : Math.max(opts.timeout, LIMIT) }, (...r) => { cut?.drop(); try { cb(...r); } finally { e.done = true; } });
+  const child = realTime.execFile(file, args, { ...opts, timeout: cut || !opts.timeout ? 0 : Math.max(opts.timeout, 2 * LIMIT) }, (...r) => { cut?.drop(); try { cb(...r); } finally { e.done = true; } });
   ran.push(e);
   return child;
 };
 childProcess.spawn = (file, args, opts = {}) => {
   const child = realTime.spawn(file, args, { ...opts, timeout: undefined });
   if (opts.timeout) {
-    const cut = heldTimer('once', opts.timeout, () => child.kill()) ?? realTime.setTimeout(() => child.kill(), Math.max(opts.timeout, LIMIT)).unref();
+    const cut = heldTimer('once', opts.timeout, () => child.kill()) ?? realTime.setTimeout(() => child.kill(), Math.max(opts.timeout, 2 * LIMIT)).unref();
     child.once('exit', () => clearTimeout(cut));
   }
   return child;
@@ -97,14 +97,15 @@ async function withHand(ms, fn) { const h = hand(ms); try { return await fn(h); 
 
 const GATES = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gates-'));
 process.on('exit', () => { try { fs.rmSync(GATES, { recursive: true, force: true }); } catch {} });
-// every node child of the tests loads this first: a wait or a timer whose number is a gate ends when the gate is opened (or its folder is gone), and a
-// limit of 5 s or more that is no gate (the CLI's wait for a reply, its 5 s for a tool) is at least LIMIT, as in this process
+// every node child of the tests loads this first: a wait or a timer whose number is a gate ends when the gate is opened (or its folder or the test process is gone), and a
+// limit of 5 s or more that is no gate (the CLI's wait for a reply, its 5 s for a tool) is at least twice LIMIT, as in this process: a wait of the test gives up first and says what it waited for
 fs.writeFileSync(path.join(GATES, 'gates.cjs'), `const fs = require('fs'), path = require('path');
 const wait = Atomics.wait, later = setTimeout; let n = 0;
 const gateOf = (ms) => { const d = path.join(__dirname, String(ms)); return Number.isInteger(ms) && fs.existsSync(d) ? d : null; };
-const limit = (ms) => (ms >= 5000 ? Math.max(ms, ${LIMIT}) : ms);
+const limit = (ms) => (ms >= 5000 ? Math.max(ms, ${2 * LIMIT}) : ms);
 const arrive = (d) => { try { fs.writeFileSync(path.join(d, process.pid + '-' + ++n), ''); } catch {} };
-const shut = (d) => fs.existsSync(d) && !fs.existsSync(path.join(d, 'open'));
+const owner = () => { try { process.kill(${process.pid}, 0); return true; } catch { return false; } };
+const shut = (d) => fs.existsSync(d) && !fs.existsSync(path.join(d, 'open')) && owner();
 Atomics.wait = (a, i, v, ms) => { const d = gateOf(ms); if (!d) return wait.call(Atomics, a, i, v, ms); arrive(d); while (shut(d)) wait.call(Atomics, a, i, v, 5); return 'timed-out'; };
 globalThis.setTimeout = (fn, ms, ...a) => { const d = gateOf(ms); if (!d) return later(fn, limit(ms), ...a); arrive(d); const t = setInterval(() => { if (!shut(d)) { clearInterval(t); fn(...a); } }, 5); return t; };
 const abortAfter = AbortSignal.timeout;
@@ -2955,7 +2956,6 @@ test('instance lock: a second server on the same config dir (sequential and conc
     const ok = pair.filter((r) => r.listening); const refused = pair.filter((r) => !r.listening);
     assert.equal(ok.length, 1, pair.map((r) => r.err).join(' | '));
     assert.deepEqual([refused[0].code, LOCK_MSG.test(refused[0].err)], [1, true]);
-    const id = fileId(sock);
     assert.ok(fs.lstatSync(sock).isSocket()); // the loser has exited and never unlinked the winner's socket
     assert.equal((await adminRequest(c.configDir, { cmd: 'devices' })).devices.length, 1);
   } finally { await Promise.all(running.map(stop)); fs.rmSync(c.root, { recursive: true, force: true }); }
