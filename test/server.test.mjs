@@ -6506,7 +6506,7 @@ test('escalation (server): after a server crash a grandchild that ignores TERM s
   await exited;
   assert.ok(!terminatedPid(fake) && !terminatedPid(grand), 'not before the deadline');
   deadline.open();
-  await waitFor(() => terminatedPid(fake)); // the deadline's TERM ends the job
+  await waitFor(() => !fs.existsSync('/proc/' + fake)); // the deadline's TERM ends the job, and it is reaped: a watchdog that leaves with its job is gone before the kill gate opens
   await kill.arrived();
   assert.ok(!terminatedPid(grand), 'the grandchild outlives the TERM');
   kill.open();
