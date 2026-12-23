@@ -4,11 +4,12 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync, execFile, spawn } from 'node:child_process';
+import childProcess, { spawnSync, execFile, spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
 import crypto from 'node:crypto';
-import { createApp, HARNESSES, parseConfig, writePrivate, trimScreen, sgrOnly, trimAnsiScreen, adminRequest, adminPath, strictOrigin, KEYS, stateOf, previewOf, summarize, menuOf, WAIT_PATTERNS, parseShortstat, acquireInstanceLock,
+import { createApp, HARNESSES, parseConfig, writePrivate, trimScreen, sgrOnly, trimAnsiScreen, adminRequest as adminRequestOf, adminPath, strictOrigin, KEYS, stateOf, previewOf, summarize, menuOf, WAIT_PATTERNS, parseShortstat, acquireInstanceLock,
   parseQuota, windowsOf, ompLine, claudeLine, codexLine, spendScanner, spendOf, spendView, priceOf, priceFor, codexRoots, repoOf, checksOf, checksOfRuns, prsOf, runOf, deployRunOf, releaseRunOf, parseUpdates, updateStatusOf, gateStatusOf, gateRunOf, resetReply, RESET_MSG, memo, codexChildMeta, parseGitSync, ompDirName, ompHead, KNOWN_VERSIONS, repoOfLink } from '../server.mjs';
 import { ADD_WATCHDOG, addOutcome } from '../server.mjs';
 
@@ -29,6 +30,110 @@ const ENV_PART = `env LANG=C.UTF-8 LC_ALL=C.UTF-8 'PATH=${HOME}/.local/bin:${HOM
 const launchOf = (loader, secrets = process.env.FCODE_SECRETS_ENV) => `${ENV_PART}${shq(`FCODE_SECRETS_ENV=${path.resolve(secrets)}`)} /bin/sh ${shq(loader)} `;
 const LAUNCH = launchOf(LOADER);
 
+// ======================= time is in the test's hand =======================
+// A slow machine must not turn a test red, so no test gives the program, a fake or itself a fixed real time for its work:
+//  - LIMIT only ends a wait for something that never comes. A wait ends by its event, never by the clock.
+//  - hand(ms): the program's timers of exactly `ms` (setTimeout, and the timeout of execFile and spawn) never run by themselves; the test fires them.
+//    ticker(ms): the same for setInterval.
+//  - gate(): whoever is told to take gate.ms (the delay of a fake, a timer in a child process) stands there until the test opens the gate.
+// So "it does not wait for the slow part" is an order, not a duration: the answer came while the slow part still stood at its gate.
+const LIMIT = 120e3;
+const realTime = { setTimeout, clearTimeout, setInterval, clearInterval, execFile, spawn };
+const hands = new Map(); // 'once 8000' or 'every 30' -> the timers that wait for the test
+function heldTimer(kind, ms, run) {
+  const set = hands.get(`${kind} ${ms}`);
+  if (!set) return null;
+  const t = { run, drop: () => set.delete(t), ref: () => t, unref: () => t, hasRef: () => false };
+  set.add(t);
+  return t;
+}
+const stopTimer = (real) => (t) => (t?.drop ? void t.drop() : real(t));
+globalThis.setTimeout = (fn, ms, ...a) => heldTimer('once', ms, () => fn(...a)) ?? realTime.setTimeout(fn, ms, ...a);
+globalThis.setInterval = (fn, ms, ...a) => heldTimer('every', ms, () => fn(...a)) ?? realTime.setInterval(fn, ms, ...a);
+globalThis.clearTimeout = stopTimer(realTime.clearTimeout);
+globalThis.clearInterval = stopTimer(realTime.clearInterval);
+// the timeouts of child processes: in the hand when the test holds that number, else never under LIMIT (the program's 5 s for one tmux call are
+// too short for a fake that starts on a loaded machine). ran: every execFile, `done` once its answer has been handled
+const ran = [];
+childProcess.execFile = (file, args, opts, cb) => {
+  const e = { line: args.join(' '), done: false };
+  const cut = opts.timeout ? heldTimer('once', opts.timeout, () => child.kill()) : null;
+  const child = realTime.execFile(file, args, { ...opts, timeout: cut || !opts.timeout ? 0 : Math.max(opts.timeout, LIMIT) }, (...r) => { cut?.drop(); try { cb(...r); } finally { e.done = true; } });
+  ran.push(e);
+  return child;
+};
+childProcess.spawn = (file, args, opts = {}) => {
+  const child = realTime.spawn(file, args, { ...opts, timeout: undefined });
+  if (opts.timeout) {
+    const cut = heldTimer('once', opts.timeout, () => child.kill()) ?? realTime.setTimeout(() => child.kill(), Math.max(opts.timeout, LIMIT)).unref();
+    child.once('exit', () => clearTimeout(cut));
+  }
+  return child;
+};
+syncBuiltinESMExports(); // the imports of server.mjs and of this file see the two above
+let lastMs = 90_000_000; // numbers of our own: whole seconds of at most five digits (fcode-add takes no others), nothing real is that long
+const newMs = () => (lastMs += 1000);
+const sleep = (ms) => new Promise((r) => realTime.setTimeout(r, ms));
+const until = async (fn, ms = LIMIT) => { const t = Date.now(); for (;;) { if (await fn()) return true; if (Date.now() - t > ms) return false; await sleep(10); } };
+// polls fn until it returns something truthy
+async function waitFor(fn, what = () => fn) {
+  let v;
+  if (!await until(async () => (v = await fn()))) throw new Error(`waitFor: never came: ${typeof what === 'function' ? what() : what}`);
+  return v;
+}
+function handOf(kind, ms) {
+  const key = `${kind} ${ms}`, set = new Set();
+  hands.set(key, set);
+  const fire = () => { const now = [...set]; if (kind === 'once') set.clear(); for (const t of now) t.run(); return now.length; };
+  return {
+    ms, fire, pending: () => set.size,
+    go: async (n = 1) => { await waitFor(() => set.size >= n, () => `${n} timer(s) ${key}, ${set.size} there`); return fire(); }, // the program has set it: now its time is over
+    off: () => hands.delete(key), // for a number of the program's own (8000): the next test has its real timers again
+  };
+}
+const hand = (ms = newMs()) => handOf('once', ms);
+const ticker = (ms = newMs()) => handOf('every', ms);
+async function withHand(ms, fn) { const h = hand(ms); try { return await fn(h); } finally { h.off(); } }
+
+const GATES = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gates-'));
+process.on('exit', () => { try { fs.rmSync(GATES, { recursive: true, force: true }); } catch {} });
+// every node child of the tests loads this first: a wait or a timer whose number is a gate ends when the gate is opened (or its folder is gone), and a
+// limit of 5 s or more that is no gate (the CLI's wait for a reply, its 5 s for a tool) is at least LIMIT, as in this process
+fs.writeFileSync(path.join(GATES, 'gates.cjs'), `const fs = require('fs'), path = require('path');
+const wait = Atomics.wait, later = setTimeout; let n = 0;
+const gateOf = (ms) => { const d = path.join(__dirname, String(ms)); return Number.isInteger(ms) && fs.existsSync(d) ? d : null; };
+const limit = (ms) => (ms >= 5000 ? Math.max(ms, ${LIMIT}) : ms);
+const arrive = (d) => { try { fs.writeFileSync(path.join(d, process.pid + '-' + ++n), ''); } catch {} };
+const shut = (d) => fs.existsSync(d) && !fs.existsSync(path.join(d, 'open'));
+Atomics.wait = (a, i, v, ms) => { const d = gateOf(ms); if (!d) return wait.call(Atomics, a, i, v, ms); arrive(d); while (shut(d)) wait.call(Atomics, a, i, v, 5); return 'timed-out'; };
+globalThis.setTimeout = (fn, ms, ...a) => { const d = gateOf(ms); if (!d) return later(fn, limit(ms), ...a); arrive(d); const t = setInterval(() => { if (!shut(d)) { clearInterval(t); fn(...a); } }, 5); return t; };
+const abortAfter = AbortSignal.timeout;
+AbortSignal.timeout = (ms) => { if (!gateOf(ms)) return abortAfter.call(AbortSignal, limit(ms)); const c = new AbortController(); setTimeout(() => c.abort(new DOMException('timeout', 'TimeoutError')), ms).unref(); return c.signal; };
+if (/server\\.mjs$/.test(process.argv[1] ?? '')) {
+  const cp = require('child_process'), run = cp.execFile;
+  cp.execFile = (file, args, opts, cb) => run(file, args, { ...opts, timeout: limit(opts.timeout) }, cb);
+  require('module').syncBuiltinESMExports();
+}
+`);
+process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --require ${JSON.stringify(path.join(GATES, 'gates.cjs'))}`.trim();
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const gates = new Set(); // still shut
+function gate(ms = newMs()) {
+  const dir = path.join(GATES, String(ms));
+  fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir);
+  const g = {
+    ms,
+    came: () => fs.readdirSync(dir).filter((f) => f !== 'open').length, // how many arrived, ever
+    held: () => (gates.has(g) ? fs.readdirSync(dir).filter((f) => f !== 'open' && alive(parseInt(f, 10))).length : 0), // how many stand there now
+    arrived: (n = 1) => waitFor(() => g.held() >= n, () => `${n} at gate ${ms}, ${g.held()} there`),
+    open: () => { gates.delete(g); fs.writeFileSync(path.join(dir, 'open'), ''); },
+    off: () => { gates.delete(g); fs.rmSync(dir, { recursive: true, force: true }); },
+  };
+  gates.add(g);
+  return g;
+}
+const adminRequest = (dir, req, ms = LIMIT) => adminRequestOf(dir, req, ms); // its own 5 s are for a person at a terminal
+
 async function boot(opts = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-test-'));
   const fakeDir = path.join(root, 'fake'); fs.mkdirSync(fakeDir);
@@ -46,7 +151,10 @@ async function boot(opts = {}) {
     spendRoots: {}, updatesFile: path.join(root, 'no-status.json'), gitSync: null, gitSyncFile: path.join(root, 'no-git-sync.json'), omp: [process.execPath, '-e', 'process.exit(1)'], gh: [process.execPath, '-e', 'process.exit(1)'],
     ompSessionsRoot: path.join(root, 'omp-sessions'), warmTickMs: 0, ...opts }); // warmTickMs 0: no warm-up from boot, so the tests that count tool calls stay as they are
   const port = await app.listen(0, '127.0.0.1');
-  const ctx = { app, port, logs, root, configDir };
+  const ctx = { app, port, logs, root, configDir, reqs: [] };
+  // what the server has seen: got(method, path) = requests that arrived (its own handler ran first), over = those whose connection or answer has ended
+  app.server.on('request', (req, res) => { const e = { method: req.method, url: req.url, over: false }; ctx.reqs.push(e); res.on('close', () => { e.over = true; }); });
+  ctx.got = (method, p) => ctx.reqs.filter((e) => e.method === method && e.url === p);
   ctx.req = (method, p, o = {}) => request(port, method, p, o);
   // pair a device the way the app does: --pair over admin.sock, then POST /api/pair
   ctx.login = async (headers = {}, name = 'test') => {
@@ -61,10 +169,12 @@ async function boot(opts = {}) {
   };
   // without the per-create `set-environment -g -u` token cleanup (A3), which the tests that count tmux calls do not expect
   ctx.calls = () => ctx.allCalls().filter((x) => x.argv[0] !== 'set-environment');
+  ctx.idle = () => waitFor(() => { const s = app.stats(); return !s.active && s.waiting + s.running + s.reads === 0; }, 'the server is idle'); // no child runs and nothing is queued
   ctx.close = async () => {
+    for (const g of gates) g.open(); // a failed test leaves nobody standing
     await app.close();
-    for (let i = 0; i < 150 && app.stats().running + app.stats().waiting > 0; i++) await new Promise((r) => setTimeout(r, 20));
-    await new Promise((r) => setTimeout(r, 100)); // let exiting fake-tmux children finish writing
+    await until(() => app.stats().running + app.stats().waiting === 0);
+    await sleep(100); // wall-clock: only for the clean-up, let exiting fakes finish writing
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
   return ctx;
@@ -77,9 +187,11 @@ function request(port, method, p, { body, headers = {}, cookie, raw, pc = true }
     let payload = raw;
     if (body !== undefined) { payload = JSON.stringify(body); h['Content-Type'] = 'application/json'; }
     if (payload !== undefined) h['Content-Length'] = Buffer.byteLength(payload);
+    const guard = realTime.setTimeout(() => r.destroy(new Error(`no answer: ${method} ${p}`)), LIMIT);
     const r = http.request({ host: '127.0.0.1', port, method, path: p, headers: h }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
+      res.on('error', reject);
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
         let json; try { json = JSON.parse(text); } catch {}
@@ -87,6 +199,7 @@ function request(port, method, p, { body, headers = {}, cookie, raw, pc = true }
       });
     });
     r.on('error', reject);
+    r.on('close', () => realTime.clearTimeout(guard));
     r.end(payload);
   });
 }
@@ -360,10 +473,7 @@ test('SSE: retry, screen event, gone on logout', () => withApp(async (c) => {
   let buf = '';
   res.setEncoding('utf8');
   res.on('data', (d) => { buf += d; });
-  const waitFor = async (s) => {
-    for (let i = 0; i < 100 && !buf.includes(s); i++) await new Promise((r) => setTimeout(r, 40));
-    assert.ok(buf.includes(s), `timeout waiting for ${s}; got ${buf}`);
-  };
+  const waitFor = async (s) => assert.ok(await until(() => buf.includes(s)), `timeout waiting for ${s}; got ${buf}`);
   await waitFor('event: screen');
   assert.ok(buf.startsWith('retry: 3000\n\n'));
   const data = JSON.parse(buf.split('event: screen\ndata: ')[1].split('\n')[0]);
@@ -415,9 +525,10 @@ test('request log: sock id and request number per connection', () => withApp(asy
 }));
 
 test('request log: lag from X-PC-Sent, only for a plain number', () => withApp(async (c) => {
-  await c.req('GET', '/', { headers: { 'X-PC-Sent': String(Date.now() - 500) } });
+  const sent = Date.now() - 500;
+  await c.req('GET', '/', { headers: { 'X-PC-Sent': String(sent) } });
   const lag = Number(reqLines(c)[0].match(/lag=(-?\d+)ms/)[1]);
-  assert.ok(lag >= 500 && lag <= 2000, lag);
+  assert.ok(lag >= 500 && lag <= Date.now() - sent, lag); // the arrival is between the sending and now
   for (const bad of ['abc', '1e99', '', '1700000000000x', '1', String(Date.now() + 2 * 86400000), String(Date.now() - 2 * 86400000)]) {
     c.logs.length = 0;
     await c.req('GET', '/', { headers: { 'X-PC-Sent': bad } });
@@ -460,7 +571,7 @@ test('startup refuses a missing or malformed config (createApp throws, the proce
       assert.throws(() => createApp({ configDir: dir, log: () => {} }), /config\.json/, text);
     }
     fs.writeFileSync(path.join(dir, 'config.json'), bad[0]);
-    const r = spawnSync(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: dir, PC_PORT: '0' }, encoding: 'utf8', timeout: 10000 });
+    const r = spawnSync(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: dir, PC_PORT: '0' }, encoding: 'utf8', timeout: LIMIT });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /config\.json is not valid JSON/);
     assert.ok(!r.stderr.includes('SEKRET'));
@@ -468,8 +579,6 @@ test('startup refuses a missing or malformed config (createApp throws, the proce
 });
 
 // ======================= rework round 1 =======================
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const until = async (fn, ms = 5000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return true; await sleep(20); } return false; };
 const withEnv = async (env, fn) => {
   const old = {};
   for (const k of Object.keys(env)) { old[k] = process.env[k]; if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k]; }
@@ -479,9 +588,9 @@ const rawHttp = (port, data) => new Promise((resolve) => {
   const s = net.connect(port, '127.0.0.1', () => s.write(data));
   let out = '';
   s.on('data', (d) => { out += d; });
-  s.on('close', () => resolve(out));
+  s.on('close', () => { clearTimeout(guard); resolve(out); });
   s.on('error', () => resolve(out));
-  setTimeout(() => s.destroy(), 2000);
+  const guard = setTimeout(() => s.destroy(), LIMIT);
 });
 // open an SSE stream; resolves on the response head (status) with the live req/res
 const openStream = (port, cookie, name = 'work') => new Promise((resolve, reject) => {
@@ -581,7 +690,7 @@ test('send and key leave any pane mode (copy-mode -q) before they type, so the p
   assert.ok(!c.calls().slice(n).some((x) => x.argv[0] === 'send-keys'));
 }));
 
-test('SSE admission: at most 50 streams, reserved before any await, all capacity released', () => withApp(async (c) => {
+test('SSE admission: at most 50 streams, reserved before any await, all capacity released', () => withApp(async (c) => { // no poll tick runs (newMs): the only captures are those of the opens
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   // one at a time: the first 50 are admitted, the rest are 503 busy (stream limit)
@@ -592,27 +701,31 @@ test('SSE admission: at most 50 streams, reserved before any await, all capacity
   for (const r of rs) { r.res?.resume(); r.req.destroy(); }
   assert.ok(await until(() => c.app.stats().streams === 0), 'streams not released');
   // a burst never holds more than 50 (a stream whose first capture finds no free read slot is 503), all released
-  let peak = 0; const iv = setInterval(() => { peak = Math.max(peak, c.app.stats().streams); }, 2);
+  let peak = 0; const iv = setInterval(() => { peak = Math.max(peak, c.app.stats().streams); }, 2).unref();
   const burst = await Promise.all(Array.from({ length: 80 }, () => openStream(c.port, cookie)));
   clearInterval(iv);
   assert.ok(peak <= 50, `peak=${peak}`);
   assert.ok(burst.every((r) => r.status === 200 || r.status === 503));
   for (const r of burst) { r.res?.resume(); r.req.destroy(); }
   assert.ok(await until(() => c.app.stats().streams === 0 && c.app.stats().running === 0));
-}, { pollMs: 60000 }));
+}, { pollMs: newMs() }));
 
 test('SSE: early-aborted opens release their slot (60 aborts, then 50 fresh streams fit)', () => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
-  await withEnv({ FAKE_TMUX_DELAY_MS: '150' }, async () => {
+  const first = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(first.ms) }, async () => {
     const reqs = Array.from({ length: 60 }, () => {
       const req = http.request({ host: '127.0.0.1', port: c.port, path: '/api/stream/work', headers: { Cookie: cookie } });
       req.on('error', () => {}); req.end();
       return req;
     });
-    assert.ok(await until(() => c.app.stats().streams > 0, 3000), 'streams were never reserved');
+    assert.ok(await until(() => c.app.stats().streams > 0), 'streams were never reserved');
+    await first.arrived();
     for (const r of reqs) r.destroy(); // abort while the first capture is still in flight
     assert.ok(await until(() => c.app.stats().streams === 0), `leaked: ${JSON.stringify(c.app.stats())}`);
+    assert.ok(first.held() > 0, 'released at once, not when the capture has ended');
+    first.open();
   });
   assert.ok(await until(() => c.app.stats().running === 0));
   const rs = [];
@@ -620,25 +733,33 @@ test('SSE: early-aborted opens release their slot (60 aborts, then 50 fresh stre
   assert.equal(rs.filter((r) => r.status === 200).length, 50);
   for (const r of rs) { r.res?.resume(); r.req.destroy(); }
   assert.ok(await until(() => c.app.stats().streams === 0 && c.app.stats().running === 0));
-}, { pollMs: 60000 }));
+}, { pollMs: newMs() }));
 
 test('SSE backpressure: polling pauses while the client does not read, resumes on drain', () => withApp(async (c) => {
   const { cookie } = await c.login();
-  await mkSession(c, cookie);
+  await mkSession(c, cookie); await mkSession(c, cookie, 'other');
+  let sres = null, drains = 0;
+  c.app.server.on('request', (req, res) => { if (req.url === '/api/stream/work') { sres = res; res.on('drain', () => { drains++; }); } });
   await withEnv({ FAKE_TMUX_BIG: '1' }, async () => {
-    const s = await openStream(c.port, cookie);
-    assert.equal(s.status, 200);
+    const s = await openStream(c.port, cookie), o = await openStream(c.port, cookie, 'other');
+    assert.deepEqual([s.status, o.status], [200, 200]);
     s.res.pause(); // a stalled phone
-    const captures = () => c.calls().filter((x) => x.argv[0] === 'capture-pane').length;
-    let prev = -1;
-    assert.ok(await until(async () => { const n = captures(); const same = n === prev; prev = n; await sleep(400); return same && n > 2; }, 15000), 'polling never paused');
-    const frozen = captures();
-    await sleep(600);
-    assert.equal(captures(), frozen); // no polling while the socket is full
-    assert.equal(c.app.stats().streams, 1);
+    o.res.resume(); // and one that reads: its looks count the poll ticks
+    const captures = (name) => c.calls().filter((x) => x.argv[0] === 'capture-pane' && x.argv.includes(`=${name}:`)).length;
+    let frozen = 0;
+    assert.ok(await until(async () => {
+      if (!sres.writableNeedDrain) return false; // the socket takes more: not paused
+      const d = drains, n = captures('work'), ticks = captures('other');
+      await waitFor(() => captures('other') >= ticks + 8);
+      if (drains !== d) return false; // it was only slow, the buffers of the system were not full yet
+      assert.equal(captures('work'), n, 'polled while the socket was full'); // eight poll ticks of the other stream, none of this one
+      frozen = n;
+      return n > 2;
+    }), 'polling never paused');
+    assert.equal(c.app.stats().streams, 2);
     s.res.resume(); // phone reads again
-    assert.ok(await until(() => captures() > frozen, 5000), 'polling did not resume');
-    s.req.destroy();
+    assert.ok(await until(() => captures('work') > frozen), 'polling did not resume');
+    s.req.destroy(); o.req.destroy();
     assert.ok(await until(() => c.app.stats().streams === 0));
   });
 }, { pollMs: 20 }));
@@ -650,7 +771,7 @@ test('SSE backpressure: a consumer that stays stuck is dropped after the drain t
     const s = await openStream(c.port, cookie);
     assert.equal(s.status, 200);
     s.res.pause();
-    assert.ok(await until(() => c.app.stats().streams === 0, 20000), 'stuck stream was not destroyed');
+    assert.ok(await until(() => c.app.stats().streams === 0), 'stuck stream was not destroyed');
     s.req.destroy();
   });
 }, { pollMs: 20, drainTimeoutMs: 400 }));
@@ -658,21 +779,32 @@ test('SSE backpressure: a consumer that stays stuck is dropped after the drain t
 test('mutation queue: at most 20 waiting (503 busy); reads capped at 7 children and never queued', () => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
-  await withEnv({ FAKE_TMUX_DELAY_MS: '100' }, async () => {
+  const first = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'copy-mode': first.ms }) }, async () => { // the first step of a send
     const before = c.calls().length;
-    const rs = await Promise.all(Array.from({ length: 30 }, (_, i) => c.req('POST', '/api/send/work', { cookie, body: { text: `m${i}`, enter: false } })));
+    let answered = 0;
+    const sends = Array.from({ length: 30 }, (_, i) => c.req('POST', '/api/send/work', { cookie, body: { text: `m${i}`, enter: false } }).finally(() => { answered++; }));
+    await waitFor(() => answered === 9 && c.app.stats().waiting === 20); // one runs, 20 wait, the other nine are refused meanwhile
+    await first.arrived();
+    first.open();
+    const rs = await Promise.all(sends);
     const ok = rs.filter((r) => r.status === 200).length; const busy = rs.filter((r) => r.status === 503);
-    assert.equal(ok + busy.length, 30);
-    assert.ok(busy.length >= 8 && ok >= 15, `ok=${ok} busy=${busy.length}`);
+    assert.deepEqual([ok, busy.length], [21, 9]);
     assert.deepEqual(busy[0].json, { error: 'busy' });
     assert.equal(c.app.stats().waiting, 0);
     assert.equal(c.calls().length - before, ok * 2); // only admitted sends reached tmux: copy-mode -q, then send-keys
   });
   // concurrent tmux children never exceed 8
-  await withEnv({ FAKE_TMUX_DELAY_MS: '120' }, async () => {
+  const shot = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(shot.ms) }, async () => {
     const before = c.calls().length;
-    let peak = 0; const iv = setInterval(() => { peak = Math.max(peak, c.app.stats().running); }, 3);
-    const rs = await Promise.all(Array.from({ length: 30 }, () => c.req('GET', '/api/screen/work', { cookie })));
+    let peak = 0, refused = 0; const iv = setInterval(() => { peak = Math.max(peak, c.app.stats().running); }, 3).unref();
+    const reads = Array.from({ length: 30 }, () => c.req('GET', '/api/screen/work', { cookie }).then((r) => { if (r.status === 503) refused++; return r; }));
+    await waitFor(() => refused === 27); // a screen takes two of the seven: three fit, the others are refused at once and never wait
+    await shot.arrived(6);
+    assert.equal(c.app.stats().running, 6);
+    shot.open();
+    const rs = await Promise.all(reads);
     clearInterval(iv);
     assert.ok(peak >= 2 && peak <= 7, `peak=${peak}`);
     assert.ok(maxOverlap(c.calls().slice(before)) <= 7);
@@ -684,7 +816,8 @@ test('mutation queue: at most 20 waiting (503 busy); reads capped at 7 children 
 test('queued sends of a closed request are cancelled; keys keep order behind text', () => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
-  await withEnv({ FAKE_TMUX_DELAY_MS: '250' }, async () => {
+  const hold = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
     const post = (text) => {
       const body = JSON.stringify({ text, enter: false });
       const req = http.request({ host: '127.0.0.1', port: c.port, method: 'POST', path: '/api/send/work', headers: { ...JSON_CT, 'X-PC': '1', Cookie: cookie, 'Content-Length': Buffer.byteLength(body) } });
@@ -692,15 +825,19 @@ test('queued sends of a closed request are cancelled; keys keep order behind tex
       return req;
     };
     const a = post('AAA');
-    await sleep(60);
+    await hold.arrived(); // its first tmux call runs
     const b = post('BBB'); // queued behind A
-    await sleep(60);
+    await waitFor(() => c.app.stats().waiting === 1);
     b.destroy(); // the phone gave up
+    await waitFor(() => c.app.stats().waiting === 0);
     const keyRes = c.req('POST', '/api/key/work', { cookie, body: { key: 'Enter' } }); // queued behind A (and the dead B)
+    await waitFor(() => c.app.stats().waiting === 1);
+    assert.equal(hold.held(), 1); // A has been running all the time
+    hold.open();
     await keyRes;
     a.destroy();
   });
-  await sleep(300);
+  await c.idle(); // nothing is queued or runs any more: BBB cannot come later
   const sends = c.calls().filter((x) => x.argv[0] === 'send-keys');
   assert.ok(sends.some((x) => x.argv.includes('AAA')));
   assert.ok(!sends.some((x) => x.argv.includes('BBB')), 'cancelled send still ran');
@@ -738,35 +875,36 @@ for (const fill of [false, true]) {
         const victim = await c.login({}, 'victim');
         const owner = await c.login({}, 'owner');
         await mkSession(c, owner.cookie);
-        await withEnv({ FAKE_TMUX_DELAY_MS: '500' }, async () => {
+        const hold = gate();
+        await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
           const blocker = c.req('POST', '/api/resize/work', { cookie: owner.cookie, body: { cols: 80, rows: 24 } }); // one tmux call: a job with two (send) would get its second one refused after a rotate
-          assert.ok(await until(() => c.app.stats().running === 1 && c.app.stats().active, 3000));
+          assert.ok(await until(() => c.app.stats().running === 1 && c.app.stats().active));
           let reads = [];
           if (fill) {
             reads = [...Array.from({ length: 3 }, () => c.req('GET', '/api/screen/work', { cookie: owner.cookie })), c.req('GET', '/api/sessions', { cookie: owner.cookie })];
-            assert.ok(await until(() => c.app.stats().running === 8, 3000), JSON.stringify(c.app.stats()));
+            assert.ok(await until(() => c.app.stats().running === 8), JSON.stringify(c.app.stats()));
             const extra = await c.req('GET', '/api/screen/work', { cookie: owner.cookie });
             assert.equal(extra.status, 503); // reads never queue
             assert.deepEqual(extra.json, { error: 'busy' });
           }
           const v = rawPost(c.port, '/api/send/work', { text: 'VICTIM', enter: true }, victim.cookie);
           v.req.end(v.data);
-          assert.ok(await until(() => c.app.stats().waiting === 1, 3000), 'victim job never queued');
+          assert.ok(await until(() => c.app.stats().waiting === 1), 'victim job never queued');
           if (action === 'logout') assert.equal((await c.req('POST', '/api/logout', { cookie: victim.cookie })).status, 200);
           if (action === 'admin-revoke') assert.deepEqual(await adminRequest(c.configDir, { cmd: 'revoke', id: await c.deviceId('victim') }), { ok: true, revoked: 1 });
           if (action === 'rotate') rotate(c);
           if (action === 'disconnect') {
             v.req.destroy();
-            assert.ok(await until(() => c.app.stats().waiting === 0, 300), 'disconnected job not removed promptly');
+            assert.ok(await until(() => c.app.stats().waiting === 0), 'disconnected job not removed');
             assert.equal(c.app.stats().active, true); // removed while the blocker still runs
           }
+          hold.open();
           assert.equal((await blocker).status, 200);
           await Promise.all(reads);
           const r = await v.done;
           if (action !== 'disconnect') assert.equal(r.status, 401);
-          assert.ok(await until(() => !c.app.stats().active && c.app.stats().waiting === 0 && c.app.stats().running === 0));
+          await c.idle(); // the victim has its answer (or is gone), nothing is queued or runs: no child can come later
         });
-        await sleep(150);
         assert.ok(!victimRan(c), 'a child was spawned for the revoked/rotated/disconnected job');
       });
     });
@@ -777,7 +915,7 @@ test('partial body, then logout -> 401 and no session is created', () => withApp
   const { cookie } = await c.login();
   const v = rawPost(c.port, '/api/sessions', { name: 'late', project: 'alpha', harness: 'shell' }, cookie);
   v.req.write(v.data.slice(0, 10));
-  await sleep(100);
+  await waitFor(() => c.got('POST', '/api/sessions').length === 1); // the head is in and was let through, the body is not
   assert.equal((await c.req('POST', '/api/logout', { cookie })).status, 200);
   v.req.end(v.data.slice(10));
   assert.equal((await v.done).status, 401);
@@ -786,8 +924,13 @@ test('partial body, then logout -> 401 and no session is created', () => withApp
 
 test('two simultaneous /api/open for one project: both 200, same name, created once', () => withApp(async (c) => {
   const { cookie } = await c.login();
-  await withEnv({ FAKE_TMUX_DELAY_MS: '100' }, async () => {
-    const rs = await Promise.all([1, 2].map(() => c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'omp' } })));
+  const hold = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
+    const both = [1, 2].map(() => c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'omp' } }));
+    await waitFor(() => c.app.stats().waiting === 1); // the second one waits while the first one runs
+    await hold.arrived();
+    hold.open();
+    const rs = await Promise.all(both);
     assert.deepEqual(rs.map((r) => r.status), [200, 200]);
     assert.deepEqual(rs.map((r) => r.json.name), ['alpha-omp', 'alpha-omp']);
     assert.deepEqual(rs.map((r) => r.json.created).sort(), [false, true]);
@@ -806,54 +949,55 @@ test('harness that exits at once: 500 harness_exited for /api/open and POST /api
   });
 }));
 
-test('text + Enter job cancelled between stages: no Enter is sent', () => withApp(async (c) => {
+test('text + Enter job cancelled between stages: no Enter is sent', () => { const enter = hand(); return withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   // pasted text: cancelled during the paste -> Enter delay
   const a = rawPost(c.port, '/api/send/work', { text: 'VICTIM line 1\nline 2', enter: true }, cookie);
   a.req.end(a.data);
+  const gone = () => waitFor(() => c.got('POST', '/api/send/work').at(-1)?.over); // the server has seen that the phone went away
   assert.ok(await until(() => c.calls().some((x) => x.argv[0] === 'paste-buffer')));
+  await waitFor(() => enter.pending() === 1);
   a.req.destroy();
-  await sleep(700);
+  await gone();
+  enter.fire(); // the delay before Enter is over
+  await c.idle();
   // typed text: cancelled while send-keys -l runs (copy-mode -q ran first, at once; send-keys is the slow one)
-  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'send-keys': 600 }) }, async () => {
-    const modes = () => c.calls().filter((x) => x.argv[0] === 'copy-mode').length;
-    const m0 = modes();
+  const typing = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'send-keys': typing.ms }) }, async () => {
     const b = rawPost(c.port, '/api/send/work', { text: 'VICTIM2', enter: true }, cookie);
     b.req.end(b.data);
-    assert.ok(await until(() => modes() > m0, 3000), 'copy-mode -q never ran');
-    await sleep(150); // send-keys -l is now running
-    assert.ok(await until(() => c.app.stats().running === 1 && c.app.stats().active, 3000));
+    await typing.arrived(); // send-keys -l is now running
     b.req.destroy();
-    assert.ok(await until(() => !c.app.stats().active && c.app.stats().running === 0));
+    await gone();
+    assert.equal(typing.held(), 1);
+    typing.open();
+    await c.idle();
   });
-  await sleep(150);
   assert.ok(c.calls().some((x) => x.argv.includes('VICTIM2'))); // the first stage was already dispatched
   assert.ok(!c.calls().some((x) => x.argv[0] === 'send-keys' && x.argv.at(-1) === 'Enter'), 'Enter sent after cancel');
-}, { pasteEnterDelayMs: 500 }));
+}, { pasteEnterDelayMs: enter.ms }); });
 
 test('mixed traffic: mutations run in FIFO order, <= 20 wait, <= 8 children, reads 503 when full', () => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   const before = c.calls().length;
-  await withEnv({ FAKE_TMUX_DELAY_MS: '150' }, async () => {
-    let peakWait = 0, peakRun = 0;
-    const iv = setInterval(() => { const s = c.app.stats(); peakWait = Math.max(peakWait, s.waiting); peakRun = Math.max(peakRun, s.running); }, 2);
+  const hold = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
+    let peakWait = 0, peakRun = 0, refused = 0;
+    const iv = setInterval(() => { const s = c.app.stats(); peakWait = Math.max(peakWait, s.waiting); peakRun = Math.max(peakRun, s.running); }, 2).unref();
     const muts = []; const reads = [];
     // "arrival order" is the order the SERVER gets the requests: each client request opens its own socket, and under load two of them can
     // connect out of order. So the next mutation is sent only once the server has seen the previous one.
-    let arrived = 0;
-    const onReq = (req) => { if (req.method === 'POST' && req.url === '/api/send/work') arrived++; };
-    c.app.server.on('request', onReq);
+    // Everything is sent while the first mutation and the first reads still run.
     for (let i = 0; i < 30; i++) {
-      muts.push(c.req('POST', '/api/send/work', { cookie, body: { text: `q${i}`, enter: false } }));
-      for (const end = Date.now() + 10000; arrived < i + 1 && Date.now() < end;) await sleep(1);
-      assert.equal(arrived, i + 1, `request q${i} never reached the server`);
+      muts.push(c.req('POST', '/api/send/work', { cookie, body: { text: `q${i}`, enter: false } }).then((r) => { if (r.status === 503) refused++; return r; }));
+      await waitFor(() => c.got('POST', '/api/send/work').length === i + 1, `request q${i} reaches the server`);
       reads.push(c.req('GET', i % 3 ? '/api/screen/work' : '/api/sessions', { cookie }));
-      await sleep(8);
     }
+    await waitFor(() => { const s = c.app.stats(); return refused === 9 && s.waiting === 20 && s.running === 8; }, () => JSON.stringify([refused, c.app.stats()])); // full: 1 + 20 mutations, 7 read slots
+    hold.open();
     const mr = await Promise.all(muts); const rr = await Promise.all(reads);
-    c.app.server.off('request', onReq);
     clearInterval(iv);
     assert.ok(peakWait <= 20, `peakWait=${peakWait}`);
     assert.ok(peakRun <= 8, `peakRun=${peakRun}`);
@@ -869,7 +1013,7 @@ test('mixed traffic: mutations run in FIFO order, <= 20 wait, <= 8 children, rea
   });
 }));
 
-test('SSE: a ping that hits backpressure during a capture, then drain -> the latest screen still arrives', () => withApp(async (c) => {
+test('SSE: a ping that hits backpressure during a capture, then drain -> the latest screen still arrives', () => { const poll = hand(), ping = ticker(); return withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   const file = path.join(c.root, 'screen.txt');
@@ -888,30 +1032,39 @@ test('SSE: a ping that hits backpressure during a capture, then drain -> the lat
       return r;
     };
     fs.writeFileSync(file, 'SCREEN-BBB\n');
-    await withEnv({ FAKE_TMUX_DELAY_MS: '200' }, async () => {
+    const shot = gate();
+    await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': shot.ms }) }, async () => {
+      await poll.go();
+      await shot.arrived(); // a capture of BBB is in flight
       armed = true;
-      assert.ok(await until(() => hit, 3000), 'no ping');
-      await sleep(600); // a capture of BBB finished while paused and was not handed to write()
+      ping.fire();
+      assert.ok(hit, 'no ping');
+      shot.open();
+      await c.idle(); // it finished while paused and was not handed to write()
     });
     assert.ok(!buf.includes('SCREEN-BBB'), 'event written while paused');
+    assert.equal(poll.pending(), 0); // and no next look is planned
     sres.emit('drain'); // the phone reads again; the screen does not change any more
-    assert.ok(await until(() => buf.includes('SCREEN-BBB'), 3000), 'latest screen lost after drain');
+    await poll.go();
+    assert.ok(await until(() => buf.includes('SCREEN-BBB')), 'latest screen lost after drain');
     s.req.destroy();
     assert.ok(await until(() => c.app.stats().streams === 0));
   });
-}, { pollMs: 30, pingMs: 60 }));
+}, { pollMs: poll.ms, pingMs: ping.ms }); });
 
-test('screen trim is linear: 2000 lines x 300 spaces < 50 ms and correct', () => {
-  const blank = `${' '.repeat(300)}\n`.repeat(2000);
-  // best of 5: one cold or descheduled run (a loaded box, a JIT warm-up) says nothing about linear versus quadratic; the best run must still be < 50 ms, which a quadratic trim never reaches
-  let out, dt = Infinity;
-  for (let i = 0; i < 5; i++) {
-    const t0 = performance.now();
-    out = trimScreen(`top  \n${blank}`);
-    dt = Math.min(dt, performance.now() - t0);
-  }
-  assert.equal(out, 'top  ');
-  assert.ok(dt < 50, `${dt} ms`);
+test('screen trim is linear: ten times the lines cost about ten times the CPU, and correct', () => {
+  const blankOf = (lines) => `${' '.repeat(300)}\n`.repeat(lines), blank = blankOf(2000);
+  // The same amount of text as 200 small screens and as 20 big ones: the same work for a linear trim, ten times as much for a quadratic one. CPU time of
+  // this process, both measured here and now, so neither the speed nor the load of the machine counts; best of 5: a JIT warm-up says nothing.
+  const cost = (text, times) => Math.min(...Array.from({ length: 5 }, () => {
+    const t = process.cpuUsage();
+    for (let i = 0; i < times; i++) trimScreen(text);
+    const u = process.cpuUsage(t);
+    return u.user + u.system;
+  }));
+  const small = cost(`top  \n${blankOf(200)}`, 200), big = cost(`top  \n${blank}`, 20);
+  assert.ok(big < 4 * small, `the same text in screens of 200 lines ${small} us, of 2000 lines ${big} us`);
+  assert.equal(trimScreen(`top  \n${blank}`), 'top  ');
   assert.equal(trimScreen(blank), '');
   assert.equal(trimScreen(`a\n${blank}b`), `a\n${blank}b`);
   assert.equal(trimScreen('x\t \n \t\n'), 'x\t ');
@@ -965,7 +1118,7 @@ test('install.sh start.sh: the loader reads GH_TOKEN alone, as data, under a str
   // env A: the inherited tokens are stale; env B adds a UTF-8 locale (gawk then rejects an awk regex that is not byte-wise)
   const envFor = (bin, file, extra = {}) => ({ PATH: `${bin}${path.delimiter}${process.env.PATH}`, FCODE_SECRETS_ENV: file, GH_TOKEN: 'stale_inherited_1', GITHUB_TOKEN: 'stale_inherited_2', ...extra });
   const ENV_B = { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' };
-  const go = (env, { v = false, shell = '/bin/sh' } = {}) => spawnSync('/bin/sh', ['-c', `exec ${shell} ${shq(LOADER)} ${v ? '-v ' : ''}${PROBE}`], { encoding: 'utf8', cwd: dir, timeout: 5000, env });
+  const go = (env, { v = false, shell = '/bin/sh' } = {}) => spawnSync('/bin/sh', ['-c', `exec ${shell} ${shq(LOADER)} ${v ? '-v ' : ''}${PROBE}`], { encoding: 'utf8', cwd: dir, timeout: LIMIT, env });
   const expect = (tok) => `${JSON.stringify([tok, null, null])}\n`; // [GH_TOKEN, OTHER, GITHUB_TOKEN]
   // out(file): the probe's output, the same on every awk and in both envs; status 0, nothing on stderr
   const out = (file = f) => {
@@ -1172,7 +1325,7 @@ test('install.sh start.sh: the loader reads GH_TOKEN alone, as data, under a str
     // name rule self-check: the names bash evaluates as arithmetic on assignment (probed in `-c` AND `-i -c`) must be a subset of the
     // six the loader refuses; a seventh name in a newer bash fails here: add it to the regex in start.sh, a row, and the docs
     if (fs.existsSync('/bin/bash')) {
-      const bash = (args, opts = {}) => spawnSync('/bin/bash', ['--norc', '--noprofile', ...args], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'], detached: true, ...opts }); // detached (setsid): `-i` opens /dev/tty, which would stop a run in a background job group
+      const bash = (args, opts = {}) => spawnSync('/bin/bash', ['--norc', '--noprofile', ...args], { encoding: 'utf8', timeout: LIMIT, stdio: ['ignore', 'pipe', 'ignore'], detached: true, ...opts }); // detached (setsid): `-i` opens /dev/tty, which would stop a run in a background job group
       const SIX = ['OPTIND', 'HISTCMD', 'MAILCHECK', 'RANDOM', 'SRANDOM', 'SECONDS'];
       const names = new Set([...bash(['-c', 'compgen -v']).stdout.split('\n'), ...bash(['-i', '-c', 'compgen -v']).stdout.split('\n'),
         ...SIX, 'LINENO', 'BASHPID', 'EPOCHSECONDS', 'EPOCHREALTIME', 'BASH_SUBSHELL', 'DIRSTACK', 'GROUPS', 'FUNCNAME', 'BASH_ARGV0', 'BASH_COMMAND', 'TMOUT', 'HISTSIZE', 'PROMPT_COMMAND', 'PS1']);
@@ -1181,7 +1334,7 @@ test('install.sh start.sh: the loader reads GH_TOKEN alone, as data, under a str
       const marked = (mode) => {
         const hit = [];
         for (const n of [...names].filter((x) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(x))) {
-          const r = spawnSync('/bin/bash', ['--norc', '--noprofile', ...mode, `: "\${${n}-}"; ${n}='x[$(touch ${mdir}/${n})0]'`], { cwd: probeDir, timeout: 5000, stdio: 'ignore', detached: true, env: { PATH: process.env.PATH, HOME: probeDir } });
+          const r = spawnSync('/bin/bash', ['--norc', '--noprofile', ...mode, `: "\${${n}-}"; ${n}='x[$(touch ${mdir}/${n})0]'`], { cwd: probeDir, timeout: LIMIT, stdio: 'ignore', detached: true, env: { PATH: process.env.PATH, HOME: probeDir } });
           assert.ok(r.status !== null && !r.error, `the probe of ${n} (bash ${mode.join(' ')}) did not finish: ${r.error?.message ?? `signal ${r.signal}`}`);
           if (fs.existsSync(path.join(mdir, n))) { hit.push(n); fs.rmSync(path.join(mdir, n)); }
         }
@@ -1296,7 +1449,7 @@ test('harness sessions: the logged launch, run as tmux runs it from a path with 
         assert.equal(cmd, `${launchOf(path.join(app, 'box', 'start.sh'), secrets)}bash -l`);
         const launch = cmd.slice(0, -'bash -l'.length) + PROBE; // the same prefix (env, PATH, secrets path, loader), a probe for the harness
         const run = () => { // tmux runs the pane command with `sh -c`, in its global env: here a stale token, as an old tmux server may hold
-          const r = spawnSync('/bin/sh', ['-c', launch], { encoding: 'utf8', timeout: 5000, env: { HOME, PATH: '/usr/bin:/bin', GH_TOKEN: 'stale_global_1' } });
+          const r = spawnSync('/bin/sh', ['-c', launch], { encoding: 'utf8', timeout: LIMIT, env: { HOME, PATH: '/usr/bin:/bin', GH_TOKEN: 'stale_global_1' } });
           assert.equal(r.status, 0, r.stderr); assert.equal(r.stderr, '');
           return r.stdout.trim();
         };
@@ -1324,7 +1477,7 @@ test('harness sessions: a relative FCODE_SECRETS_ENV is made absolute once at st
       assert.equal(cmd, `${launchOf(LOADER, secrets)}bash -l`); // the absolute path, not the relative one
       if (process.platform === 'win32') return; // running the launch needs POSIX sh
       fs.writeFileSync(secrets, 'export GH_TOKEN=tok_abs1\n');
-      const r = spawnSync('/bin/sh', ['-c', cmd.slice(0, -'bash -l'.length) + PROBE], { encoding: 'utf8', cwd: elsewhere, timeout: 5000, env: { HOME, PATH: '/usr/bin:/bin' } });
+      const r = spawnSync('/bin/sh', ['-c', cmd.slice(0, -'bash -l'.length) + PROBE], { encoding: 'utf8', cwd: elsewhere, timeout: LIMIT, env: { HOME, PATH: '/usr/bin:/bin' } });
       assert.deepEqual([r.status, r.stderr, r.stdout.trim()], [0, '', '["tok_abs1",null,null]']); // tmux starts the pane in the project dir
     }));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -1414,17 +1567,20 @@ test('screen reads take both read slots or none (no half-spawned capture)', () =
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   const before = c.calls().length;
-  await withEnv({ FAKE_TMUX_DELAY_MS: '500' }, async () => {
+  const shot = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'capture-pane': shot.ms, 'display-message': shot.ms }) }, async () => {
     const three = Array.from({ length: 3 }, () => c.req('GET', '/api/screen/work', { cookie }));
-    assert.ok(await until(() => c.app.stats().reads === 6, 3000));
+    assert.ok(await until(() => c.app.stats().reads === 6));
     const r = await c.req('GET', '/api/screen/work', { cookie }); // only 1 slot left
     assert.deepEqual([r.status, r.json], [503, { error: 'busy' }]);
     assert.equal(c.app.stats().reads, 6);
     const ls = c.req('GET', '/api/sessions', { cookie }); // a one-slot read still fits
     assert.equal((await ls).status, 200);
+    assert.equal(c.app.stats().reads, 6); // the three were running all the time
+    shot.open();
     assert.deepEqual((await Promise.all(three)).map((x) => x.status), [200, 200, 200]);
   });
-  await sleep(100);
+  await c.idle();
   const calls = c.calls().slice(before);
   assert.equal(calls.filter((x) => x.argv[0] === 'capture-pane').length, 3);
   assert.equal(calls.filter((x) => x.argv[0] === 'display-message').length, 3);
@@ -1452,7 +1608,7 @@ test('SSE data lines escape U+2028, U+2029 and U+0085 and still parse to the sam
 // ======================= A4: device pairing =======================
 // the admin CLI as a real child process (async: the server under test lives in this process)
 const cli = (configDir, args) => new Promise((resolve) => {
-  execFile(process.execPath, [SERVER, ...args], { env: { ...process.env, PC_CONFIG_DIR: configDir }, encoding: 'utf8', timeout: 15000, windowsHide: true },
+  execFile(process.execPath, [SERVER, ...args], { env: { ...process.env, PC_CONFIG_DIR: configDir }, encoding: 'utf8', timeout: LIMIT, windowsHide: true },
     (err, stdout, stderr) => resolve({ status: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr }));
 });
 const TAG = crypto.createHmac('sha256', Buffer.alloc(32, 7)).update('fcoding-devices').digest('hex'); // boot()'s secret
@@ -1817,7 +1973,7 @@ const envWith = (vars) => { // process.env without any case variant of the keys 
   return { ...env, ...vars };
 };
 const cliEnv = (c, extra = {}) => new Promise((resolve) => {
-  execFile(process.execPath, [SERVER, ...extra.args], { env: envWith({ PC_CONFIG_DIR: c.configDir, ...extra.env }), encoding: 'utf8', timeout: 15000, windowsHide: true },
+  execFile(process.execPath, [SERVER, ...extra.args], { env: envWith({ PC_CONFIG_DIR: c.configDir, ...extra.env }), encoding: 'utf8', timeout: LIMIT, windowsHide: true },
     (err, stdout, stderr) => resolve({ status: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr }));
 });
 
@@ -2264,13 +2420,13 @@ test('startup refuses an invalid devices.json (exit 1, nothing of the file print
       assert.throws(() => createApp({ configDir: c.configDir, log: () => {} }), /devices\.json/, text);
     }
     fs.writeFileSync(f, bad[0]);
-    const r = spawnSync(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: c.configDir, PC_PORT: '0' }, encoding: 'utf8', timeout: 10000 });
+    const r = spawnSync(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: c.configDir, PC_PORT: '0' }, encoding: 'utf8', timeout: LIMIT });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /devices\.json is not valid JSON/);
     assert.ok(!r.stderr.includes('SEKRET'));
     for (const keyHash of [1234567890123456, 1e63]) { // numeric fields: the real server exits 1 too
       fs.writeFileSync(f, JSON.stringify({ devices: [{ ...ok, keyHash, id: 1234567890123456 }] }));
-      assert.equal(spawnSync(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: c.configDir, PC_PORT: '0' }, timeout: 10000 }).status, 1);
+      assert.equal(spawnSync(process.execPath, [SERVER], { env: { ...process.env, PC_CONFIG_DIR: c.configDir, PC_PORT: '0' }, timeout: LIMIT }).status, 1);
     }
     fs.writeFileSync(f, JSON.stringify({ secretTag: TAG, devices: [ok] }));
     assert.equal(createApp({ configDir: c.configDir, log: () => {} }).devices.size, 1);
@@ -2418,11 +2574,12 @@ test('admin.sock handles only the first line of a connection', { skip: process.p
       const s = net.connect({ path: adminPath(c.configDir), allowHalfOpen: true }); // keeps writing after the server's reply
       let buf = '';
       s.on('data', (d) => { buf += d; });
-      s.on('end', () => { s.end('{"cmd":"pair","name":"two"}\n'); setTimeout(() => resolve(buf), 100); }); // a second chunk on the same connection
+      s.on('end', () => s.end('{"cmd":"pair","name":"two"}\n')); // a second chunk on the same connection
+      s.on('close', () => resolve(buf));
       s.on('error', reject); // Windows pipes cannot half-close (EPIPE): POSIX only
       s.on('connect', () => s.write('{"cmd":"pair","name":"one"}\n'));
     });
-    await sleep(100);
+    await adminRequest(c.configDir, { cmd: 'devices' }); // a later connection has its answer: the server had the second chunk before that
     assert.equal(reply.trim().split('\n').length, 1);
     assert.equal(calls, 1);
     assert.equal((await pairReq(c, JSON.parse(reply).code)).status, 200); // the first code is still the pending one
@@ -2637,17 +2794,21 @@ test('overview git: branch, diff and ahead parsed; a non-repo gives nulls; cache
 test('overview gate: one read slot for the whole job, 503 when the read slots are full', () => withApp(async (c) => {
   const { cookie } = await c.login();
   for (const n of ['s1', 's2', 's3']) await mkSession(c, cookie, n);
-  // screens hold their 2 slots for 3 s; each overview capture takes 250 ms
-  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': 3000, 'capture-pane -S': 3000, 'capture-pane': 250 }) }, async () => {
+  // the screens hold their 2 slots, and the overview its first capture, until the test lets them go
+  const shots = gate(), capture = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': shots.ms, 'capture-pane -S': shots.ms, 'capture-pane': capture.ms }) }, async () => {
     const screens = Array.from({ length: 3 }, () => c.req('GET', '/api/screen/s1', { cookie }));
-    assert.ok(await until(() => c.app.stats().reads === 6, 3000));
+    assert.ok(await until(() => c.app.stats().reads === 6));
     const before = c.calls().length;
     const ov = c.req('GET', '/api/overview', { cookie });
-    assert.ok(await until(() => c.app.stats().reads === 7, 1000), `reads=${c.app.stats().reads}`); // 6 screens + the overview
+    await capture.arrived();
+    assert.deepEqual([c.app.stats().reads, c.app.stats().running], [7, 7]); // 6 of the screens + the overview, one child at a time
     const samples = [];
-    const iv = setInterval(() => samples.push(c.app.stats().reads), 2);
+    const iv = setInterval(() => samples.push(c.app.stats().reads), 2).unref();
     const second = await c.req('GET', '/api/overview', { cookie }); // while the first one runs
     assert.deepEqual([second.status, second.json], [503, { error: 'busy' }]);
+    await waitFor(() => samples.length > 10);
+    capture.open();
     const r = await ov;
     clearInterval(iv);
     assert.equal(r.status, 200);
@@ -2657,6 +2818,7 @@ test('overview gate: one read slot for the whole job, 503 when the read slots ar
     assert.ok(six > 10 && samples.slice(0, six).every((x) => x === 7) && samples.slice(six).every((x) => x === 6), `reads during the overview: ${samples.join(',')}`);
     assert.equal(c.app.stats().reads, 6); // the screens still hold theirs
     assert.ok(maxOverlap(c.calls().slice(before).filter((x) => x.argv[0] === 'list-sessions' || (x.argv[0] === 'capture-pane' && !x.argv.includes('-S')))) <= 1);
+    shots.open();
     await Promise.all(screens);
   });
   assert.ok(await until(() => c.app.stats().reads === 0 && c.app.stats().running === 0));
@@ -2665,13 +2827,15 @@ test('overview gate: one read slot for the whole job, 503 when the read slots ar
 test('overview gate: a revoke during the job stops it at the gate (401, no further child)', () => withApp(async (c) => {
   const a = await c.login({}, 'victim');
   for (const n of ['s1', 's2', 's3', 's4']) await mkSession(c, a.cookie, n);
-  await withEnv({ FAKE_TMUX_DELAY_MS: '250' }, async () => {
+  const hold = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
     const before = c.calls().length;
     const ov = c.req('GET', '/api/overview', { cookie: a.cookie });
-    assert.ok(await until(() => c.app.stats().running === 1, 3000));
+    await hold.arrived();
     assert.deepEqual(await adminRequest(c.configDir, { cmd: 'revoke', id: await c.deviceId('victim') }), { ok: true, revoked: 1 });
+    hold.open();
     assert.equal((await ov).status, 401);
-    await sleep(400);
+    await c.idle(); // the job has given its slot back: it starts nothing more
     const caps = c.calls().slice(before).filter((x) => x.argv[0] === 'capture-pane');
     assert.ok(caps.length <= 1, `captures after revoke: ${caps.length}`);
   });
@@ -2792,8 +2956,7 @@ test('instance lock: a second server on the same config dir (sequential and conc
     assert.equal(ok.length, 1, pair.map((r) => r.err).join(' | '));
     assert.deepEqual([refused[0].code, LOCK_MSG.test(refused[0].err)], [1, true]);
     const id = fileId(sock);
-    await sleep(200);
-    assert.equal(fileId(sock), id); // the loser never unlinked the winner's socket
+    assert.ok(fs.lstatSync(sock).isSocket()); // the loser has exited and never unlinked the winner's socket
     assert.equal((await adminRequest(c.configDir, { cmd: 'devices' })).devices.length, 1);
   } finally { await Promise.all(running.map(stop)); fs.rmSync(c.root, { recursive: true, force: true }); }
 });
@@ -2848,47 +3011,54 @@ else if (sub === 'rev-list') process.exit(128);`);
 
 test('overview git: a revoke during a slow git call caches nothing; the next overview runs git again', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-fgit-'));
-  const g = fakeGitIn(tmp, { sleepMs: 400 });
+  const slow = gate(), g = fakeGitIn(tmp, { sleepMs: slow.ms });
   try {
     await withApp(async (c) => {
       const a = await c.login({}, 'victim');
       const ov = c.req('GET', '/api/overview', { cookie: a.cookie });
-      assert.ok(await until(() => g.calls().length === 1 && c.app.stats().running === 1, 3000));
+      await slow.arrived();
       assert.deepEqual(await adminRequest(c.configDir, { cmd: 'revoke', id: await c.deviceId('victim') }), { ok: true, revoked: 1 });
+      slow.open();
       assert.equal((await ov).status, 401);
       const b = await c.login({}, 'next');
       assert.equal((await c.req('GET', '/api/overview', { cookie: b.cookie })).status, 200);
       assert.equal(g.calls().length, 2); // git ran again: the stopped round was not cached
       assert.equal((await c.req('GET', '/api/overview', { cookie: b.cookie })).status, 200);
       assert.equal(g.calls().length, 2); // the completed round is
-    }, { git: g.spec });
+    }, { git: g.spec, now: () => T0 }); // a clock that stands still: the 10 s of the cache never pass
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 test('overview git: concurrent cold overviews share one git run per dir; a stopped owner hands over', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-fgit-'));
-  const g = fakeGitIn(tmp, { branch: 'main', sleepMs: 300 });
+  const slow = gate(), later = gate(), g = fakeGitIn(tmp, { branch: 'main', sleepMs: slow.ms });
   try {
     await withApp(async (c) => {
       const { cookie } = await c.login({}, 'one');
-      const rs = await Promise.all(Array.from({ length: 4 }, () => c.req('GET', '/api/overview', { cookie })));
+      const four = Array.from({ length: 4 }, () => c.req('GET', '/api/overview', { cookie }));
+      await waitFor(() => c.got('GET', '/api/overview').length === 4 && c.app.stats().reads >= 4 && slow.held() === 1); // each holds its slot, one git runs
+      slow.open();
+      const rs = await Promise.all(four);
       assert.ok(rs.every((r) => r.status === 200 && r.json.projects[0].branch === 'main'));
       assert.equal(g.calls().filter((x) => x[4] === 'rev-parse').length, 1); // one round for ABS, shared
       // the owner of a cold round is revoked mid-way: a waiting overview runs its own round
       fs.rmSync(path.join(tmp, 'git.jsonl'));
+      fakeGitIn(tmp, { branch: 'main', sleepMs: later.ms }); // the same file, slow again
       const f = path.join(c.configDir, 'config.json');
       writePrivate(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), projects: { fresh: tmp } })); // a cold dir
       const victim = await c.login({}, 'victim');
       const first = c.req('GET', '/api/overview', { cookie: victim.cookie });
-      assert.ok(await until(() => g.calls().length === 1, 3000));
+      await later.arrived();
       const second = c.req('GET', '/api/overview', { cookie });
-      await sleep(50);
+      await waitFor(() => c.got('GET', '/api/overview').length === 6 && c.app.stats().reads === 2); // it has its slot and waits for the git of the first
       await adminRequest(c.configDir, { cmd: 'revoke', id: await c.deviceId('victim') });
+      assert.equal(later.held(), 1);
+      later.open();
       assert.equal((await first).status, 401);
       const s2 = await second;
       assert.equal(s2.status, 200);
       assert.equal(s2.json.projects[0].branch, 'main');
-    }, { git: g.spec });
+    }, { git: g.spec, now: () => T0 });
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
@@ -2947,14 +3117,15 @@ test('open fresh: a name created outside the server meanwhile moves on to base-2
 test('overview: a client disconnect mid-job frees the read slot and starts no later capture', () => withApp(async (c) => {
   const { cookie } = await c.login();
   for (const n of ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']) await mkSession(c, cookie, n);
-  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'capture-pane': 400 }) }, async () => {
+  const shot = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'capture-pane': shot.ms }) }, async () => {
     const req = http.get({ host: '127.0.0.1', port: c.port, path: '/api/overview', headers: { 'X-PC': '1', Cookie: cookie } });
     req.on('error', () => {});
-    assert.ok(await until(() => c.calls().length >= 0 && c.app.stats().running === 1 && c.app.stats().reads >= 1, 3000));
-    await sleep(150); // inside list-sessions or the first, delayed capture
+    await shot.arrived(); // the first captures are in flight
     req.destroy();
-    assert.ok(await until(() => c.app.stats().reads === 0 && c.app.stats().running === 0, 3000), JSON.stringify(c.app.stats()));
-    await sleep(900);
+    await waitFor(() => c.got('GET', '/api/overview')[0].over); // the server has seen it
+    shot.open();
+    await c.idle(); // the job has given its slot back: it starts nothing more
     const caps = c.calls().filter((x) => x.argv[0] === 'capture-pane');
     assert.ok(caps.length <= 4, `captures: ${caps.length} (at most the 4 in flight when it went; 8 without the gate)`);
     assert.equal(c.app.stats().reads, 0);
@@ -3092,72 +3263,85 @@ const openTexts = (c, cookie, name) => new Promise((resolve, reject) => { // an 
   req.on('error', reject); req.end();
 });
 
-test('SSE: a key or text sent to the session shows its new screen at once, not on the next poll tick', () => withApp(async (c) => {
+// the looks after a key: at once, at +100 and at +250 ms (POKE_MS); the poll tick and the two later ones are in the test's hand
+const withPokes = (fn) => withHand(100, (second) => withHand(250, (last) => fn(hand(), second, last)));
+
+test('SSE: a key or text sent to the session shows its new screen at once, not on the next poll tick', () => withPokes((poll, second, last) => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   await mkSession(c, cookie, 'other');
   setSession(c, 'work', { screen: 'one\n' }); setSession(c, 'other', { screen: 'other one\n' });
   const s = await openTexts(c, cookie, 'work'), o = await openTexts(c, cookie, 'other');
   assert.ok(await until(() => s.texts().length === 1 && o.texts().length === 1));
-  await sleep(100); // the first poll tick (5 s away) has not run
+  const looks = () => c.calls().filter((x) => x.argv[0] === 'capture-pane' && x.argv.includes('=other:')).length;
+  await c.idle();
+  const l0 = looks();
   setSession(c, 'work', { screen: 'two\n' }); setSession(c, 'other', { screen: 'other two\n' });
   assert.equal((await c.req('POST', '/api/key/work', { cookie, body: { key: 'M-a' } })).status, 200);
-  assert.ok(await until(() => s.texts().length === 2, 1500), 'a key did not wake the stream');
+  assert.ok(await until(() => s.texts().length === 2), 'a key did not wake the stream'); // no poll tick can have done it: none ever runs here
   assert.deepEqual(s.texts()[1], 'two');
-  await sleep(400); // past the last poke (250 ms): a wake of the other session's stream would have landed by now
+  await second.go(); await c.idle(); await last.go(); await c.idle(); // all three pokes of the key are over
+  assert.equal(looks(), l0, 'a key to one session made the stream of another look');
   assert.equal(o.texts().length, 1, 'a key to one session woke the stream of another');
   setSession(c, 'work', { screen: 'three\n' });
   assert.equal((await c.req('POST', '/api/send/work', { cookie, body: { text: 'hi', enter: true } })).status, 200);
-  assert.ok(await until(() => s.texts().length === 3, 1500), 'text did not wake the stream');
+  assert.ok(await until(() => s.texts().length === 3), 'text did not wake the stream');
   s.req.destroy(); o.req.destroy();
   assert.ok(await until(() => c.app.stats().streams === 0));
   assert.equal(c.app.stats().wakers, 0, 'a closed stream left its wake function registered');
   assert.equal((await c.req('POST', '/api/key/work', { cookie, body: { key: 'Escape' } })).status, 200); // no stream left to wake: nothing breaks
-}, { pollMs: 5000 }));
+  second.fire(); last.fire();
+}, { pollMs: poll.ms })));
 
-test('SSE: a screen that redraws after the key (omp closing its hub) arrives with the follow-up looks, long before the next poll tick', () => withApp(async (c) => {
+test('SSE: a screen that redraws after the key (omp closing its hub) arrives with the follow-up looks, long before the next poll tick', () => withPokes((poll, second, last) => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   setSession(c, 'work', { screen: 'hub\n' });
   const s = await openTexts(c, cookie, 'work');
   assert.ok(await until(() => s.texts().length === 1));
-  await sleep(100);
+  const looks = () => c.calls().filter((x) => x.argv[0] === 'capture-pane').length, l0 = looks();
   assert.equal((await c.req('POST', '/api/key/work', { cookie, body: { key: 'Escape' } })).status, 200);
-  await sleep(150); // the redraw lands after the first look (+0) and before the last (+250)
-  setSession(c, 'work', { screen: 'closed\n' });
-  assert.ok(await until(() => s.texts().length === 2, 1500), 'the follow-up looks missed the redraw');
+  await waitFor(() => looks() === l0 + 1); // the look at once
+  await second.go(); await waitFor(() => looks() === l0 + 2); await c.idle();
+  assert.equal(s.texts().length, 1);
+  setSession(c, 'work', { screen: 'closed\n' }); // the redraw lands after the first two looks and before the last
+  await last.go();
+  assert.ok(await until(() => s.texts().length === 2), 'the follow-up looks missed the redraw');
   assert.deepEqual(s.texts()[1], 'closed');
   s.req.destroy();
   assert.ok(await until(() => c.app.stats().streams === 0));
   assert.equal(c.app.stats().wakers, 0);
-}, { pollMs: 5000 }));
+}, { pollMs: poll.ms })));
 
-test('SSE: a wake while a capture is in flight gets one follow-up look (the capture may predate the key)', () => withApp(async (c) => {
+test('SSE: a wake while a capture is in flight gets one follow-up look (the capture may predate the key)', () => withPokes((poll, second, last) => withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   setSession(c, 'work', { screen: 'before\n' });
   const s = await openTexts(c, cookie, 'work');
   assert.ok(await until(() => s.texts().length === 1));
-  await sleep(100);
-  // capture-pane reads the screen at once, display-message answers 800 ms later: a capture started by the key is in flight until then
-  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': 800 }) }, async () => {
+  await c.idle();
+  // capture-pane reads the screen at once, display-message answers when the test lets it: a capture started by the key is in flight until then
+  const cursor = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': cursor.ms }) }, async () => {
     const count = (cmd) => c.calls().filter((x) => x.argv[0] === cmd).length;
-    const caps0 = count('capture-pane'), dms0 = count('display-message');
+    const caps0 = count('capture-pane');
     assert.equal((await c.req('POST', '/api/key/work', { cookie, body: { key: 'Enter' } })).status, 200);
     // the key's capture has read 'before' (its process exited) while its display-message is still waiting: the capture is in flight
-    assert.ok(await until(() => count('capture-pane') > caps0, 700), 'the key started no capture');
-    assert.equal(count('display-message'), dms0, 'the capture finished before the screen changed (slow runner): not in flight');
-    await sleep(300); // the pokes at +100 and +250 found it in flight
+    assert.ok(await until(() => count('capture-pane') > caps0), 'the key started no capture');
+    await cursor.arrived();
+    await second.go(); await last.go(); // the pokes at +100 and +250 find it in flight
+    assert.deepEqual([count('capture-pane'), cursor.held()], [caps0 + 1, 1]);
     setSession(c, 'work', { screen: 'after\n' });
-    assert.ok(await until(() => s.texts().length === 2, 4000), 'no follow-up look after the capture that was in flight');
+    cursor.open();
+    assert.ok(await until(() => s.texts().length === 2), 'no follow-up look after the capture that was in flight');
     assert.deepEqual(s.texts()[1], 'after');
   });
   s.req.destroy();
   assert.ok(await until(() => c.app.stats().streams === 0));
   assert.equal(c.app.stats().wakers, 0);
-}, { pollMs: 5000 }));
+}, { pollMs: poll.ms })));
 
-test('SSE: a key while the stream is paused by a ping waits for drain, then the first look comes at once (not after the poll tick)', () => withApp(async (c) => {
+test('SSE: a key while the stream is paused by a ping waits for drain, then the first look comes at once (not after the poll tick)', () => withPokes((poll, second, last) => { const ping = ticker(); return withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   setSession(c, 'work', { screen: 'one\n' });
@@ -3169,21 +3353,24 @@ test('SSE: a key while the stream is paused by a ping waits for drain, then the 
   let hit = false;
   sres.write = (chunk, ...rest) => {
     const r = orig(chunk, ...rest);
-    if (!hit && String(chunk).startsWith(': ping')) { hit = true; return false; } // socket "full": paused, the poll timer (5 s) is pending
+    if (!hit && String(chunk).startsWith(': ping')) { hit = true; return false; } // socket "full": paused, the poll timer is pending
     return r;
   };
-  assert.ok(await until(() => hit, 3000), 'no ping');
+  await waitFor(() => poll.pending() === 1);
+  ping.fire();
+  assert.ok(hit, 'no ping');
   setSession(c, 'work', { screen: 'two\n' });
   assert.equal((await c.req('POST', '/api/key/work', { cookie, body: { key: 'Escape' } })).status, 200);
-  await sleep(400); // past the last poke (250 ms)
+  await waitFor(() => poll.pending() === 0); // the first poke took the pending poll timer away: 'drain' plans the look
+  await second.go(); await last.go(); await c.idle(); // all three pokes are over
   assert.equal(s.texts().length, 1, 'event written while paused');
   sres.emit('drain'); // the phone reads again
-  assert.ok(await until(() => s.texts().length === 2, 1500), 'no look right after drain');
+  assert.ok(await until(() => s.texts().length === 2), 'no look right after drain');
   assert.deepEqual(s.texts()[1], 'two');
   s.req.destroy();
   assert.ok(await until(() => c.app.stats().streams === 0));
   assert.equal(c.app.stats().wakers, 0);
-}, { pollMs: 5000, pingMs: 100 }));
+}, { pollMs: poll.ms, pingMs: ping.ms }); }));
 
 // ======================= T35: delta=1 (SSE `patch` events) =======================
 const openSse = (c, cookie, query) => new Promise((resolve, reject) => {
@@ -3252,7 +3439,7 @@ test('delta=1: first event is full; later ones are patches that rebuild the exac
   assert.ok(await until(() => c.app.stats().streams === 0));
 }));
 
-test('delta=1: a send refused while paused leaves the base alone (next patch is against the last DELIVERED screen); a cursor-only change is a patch with no lines', () => withApp(async (c) => {
+test('delta=1: a send refused while paused leaves the base alone (next patch is against the last DELIVERED screen); a cursor-only change is a patch with no lines', () => { const poll = hand(), ping = ticker(); return withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   let sres = null;
@@ -3272,16 +3459,22 @@ test('delta=1: a send refused while paused leaves the base alone (next patch is 
   // T1 (status line + line 10) is captured while the ping pauses the socket: its send is refused, the client never gets it
   const t1 = bigScreen(60, ' spin 2').split('\n').map((l, i) => (i === 10 ? 'changed' : l)).join('\n');
   setSession(c, 'work', { screen: t1 + '\n' });
-  await withEnv({ FAKE_TMUX_DELAY_MS: '200' }, async () => {
+  const shot = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': shot.ms }) }, async () => {
+    await poll.go();
+    await shot.arrived(); // the capture of T1 is in flight
     armed = true;
-    assert.ok(await until(() => hit, 3000), 'no ping');
-    await sleep(600);
+    ping.fire();
+    assert.ok(hit, 'no ping');
+    shot.open();
+    await c.idle(); // it has ended, while paused
   });
   assert.equal(s.events().length, 1, 'event written while paused');
   // T2 only moves another line; against the DELIVERED T0 the patch must still carry T1's changes too
   const t2 = t1.split('\n').map((l, i) => (i === 20 ? 'again' : l)).join('\n');
   setSession(c, 'work', { screen: t2 + '\n' });
   sres.emit('drain');
+  await poll.go();
   assert.ok(await until(() => s.events().length === 2), 'nothing after drain');
   const e = s.events()[1];
   assert.equal(e.event, 'patch');
@@ -3291,6 +3484,7 @@ test('delta=1: a send refused while paused leaves the base alone (next patch is 
   assert.equal(screenHash(e.data, text), e.data.hash);
   // cursor only: same text, new hash, a patch with no lines
   setSession(c, 'work', { cursor: '7 9' });
+  await poll.go();
   assert.ok(await until(() => s.events().length === 3), 'a cursor-only change sent nothing');
   const e3 = s.events()[2];
   assert.equal(e3.event, 'patch');
@@ -3300,7 +3494,7 @@ test('delta=1: a send refused while paused leaves the base alone (next patch is 
   assert.equal(screenHash(e3.data, text), e3.data.hash);
   s.req.destroy();
   assert.ok(await until(() => c.app.stats().streams === 0));
-}, { pollMs: 30, pingMs: 60 }));
+}, { pollMs: poll.ms, pingMs: ping.ms }); });
 
 test('delta=1: a large change falls back to a full screen event', () => withApp(async (c) => {
   const { cookie } = await c.login();
@@ -3433,16 +3627,6 @@ function spendDirs(root) {
   for (const x of Object.values(d)) for (const f of fs.readdirSync(path.join(x, 'p'))) fs.utimesSync(path.join(x, 'p', f), T0 / 1000, T0 / 1000);
   return { omp: [d.omp], claude: [d.claude], codex: [d.codex, d.archived], dirs: d };
 }
-// polls fn (every 20 ms, 10 s at most) until it returns something truthy
-async function waitFor(fn, ms = 10000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('waitFor: timed out');
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
 async function homeApp(fn, extra = {}) {
   const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-tool-'));
   fs.writeFileSync(path.join(toolDir, 'fake-tool.mjs'), FAKE_TOOL_SRC);
@@ -3452,9 +3636,13 @@ async function homeApp(fn, extra = {}) {
   const clock = { t: T0 };
   const roots = spendDirs(toolDir);
   const c = await boot({ omp: tool, gh: tool, git: tool, now: () => clock.t, spendRoots: roots, updatesFile: path.join(toolDir, 'status.json'),
-    config: { timeZone: 'UTC' }, ...extra }); // the fixtures' days are UTC days
+    config: { timeZone: 'UTC' }, // the fixtures' days are UTC days
+    homeWaitMs: LIMIT, homeFreshWaitMs: LIMIT, resetReplyMs: LIMIT, resetTimeoutMs: LIMIT, ...extra }); // a reply waits for its parts, however slow the machine; the defaults have a test of their own
+  const from = ran.length;
+  c.ended = (sub) => ran.slice(from).filter((e) => e.done && e.line.includes(sub)).length; // tool runs whose answer the server has handled
   c.clock = clock; c.roots = roots;
   c.setRules = (r) => fs.writeFileSync(path.join(toolDir, 'rules.json'), JSON.stringify(r));
+  c.rules = () => JSON.parse(fs.readFileSync(path.join(toolDir, 'rules.json'), 'utf8'));
   c.toolCalls = (sub = '') => {
     try { return fs.readFileSync(path.join(toolDir, 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l).join(' ')).filter((l) => l.includes(sub)); } catch { return []; }
   };
@@ -3462,7 +3650,7 @@ async function homeApp(fn, extra = {}) {
   c.home = async () => { const r = await c.req('GET', '/api/home', { cookie: c.cookie }); assert.equal(r.status, 200, r.text); return r.json; };
   c.reset = (body, o = {}) => c.req('POST', '/api/codex-reset', { cookie: c.cookie, body, ...o });
   c.homeUntil = (ok) => waitFor(async () => { const h = await c.home(); return ok(h) && h; }); // a background refresh landed
-  // warm: the first listing has landed and the quota is built from it. A cold spawn can be slower than homeWait / 2, and the
+  // warm: the first listing has landed and the quota is built from it. A cold spawn can be slower than a short homeWait / 2, and the
   // quota built without it is cached 60 s on the frozen clock, so each miss lets the listing land and moves past QUOTA_TTL.
   // `ok` can also wait for the other parts; the reply that passed it is returned.
   c.warm = async (ok = (h) => h.accounts[3]?.resets.target) => {
@@ -3475,7 +3663,7 @@ async function homeApp(fn, extra = {}) {
     await c.app.homeIdle();
     return h;
   };
-  try { await fn(c); } finally { await c.app.homeIdle(); await c.close(); fs.rmSync(toolDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+  try { await fn(c); } finally { for (const g of gates) g.open(); await c.app.homeIdle(); await c.close(); fs.rmSync(toolDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 }
 
 test('quota: omp reports -> accounts by credential id; unreported windows hidden; labels, plan, resets, stale', () => {
@@ -4302,21 +4490,68 @@ test('GET /api/home: a failed gate-repos.json write is not fatal and is retried 
   }, { writePrivate: (f, d) => { if (path.basename(f) === 'gate-repos.json') { attempts++; throw new Error('disk full'); } return writePrivate(f, d); } });
 });
 
-test('GET /api/home never waits long: a slow part is empty the first time, then served from the cache while it refreshes', () => homeApp(async (c) => {
-  c.setRules([['usage --json', { file: FIX('omp-usage.json'), delay: 1500 }], ['pr list', { stdout: '[]', delay: 1500 }], ...baseRules()]);
-  let t0 = Date.now();
-  let h = await c.home();
-  assert.ok(Date.now() - t0 < 1200, `took ${Date.now() - t0} ms`); // homeWaitMs 300 per part, in parallel
-  assert.deepEqual(h.accounts, []); // not ready yet: empty, the rest answers (updates; spend if its scan was quick)
-  assert.deepEqual(h.projects, ['alpha', 'my.proj'].map((name) => ({ name, repo: null, branch: null, prs: null, lastRun: null, loading: true, git: GIT_NULL })));
-  assert.ok('spend' in h.totals && Array.isArray(h.totals.byHarness) && h.updates.omp);
-  h = await c.homeUntil((x) => x.accounts.length === 4 && x.projects[0].repo && x.totals.spend);
-  c.clock.t += 121e3; // both TTLs over, both tools still slow: the cached parts at once
-  t0 = Date.now();
-  h = await c.home();
-  assert.ok(Date.now() - t0 < 1000);
-  assert.deepEqual([h.accounts.length, h.projects.length], [4, 2]);
-}, { homeWaitMs: 300 }));
+test('GET /api/home never waits long: a slow part is empty the first time, then served from the cache while it refreshes', () => {
+  const wait = hand();
+  return homeApp(async (c) => {
+    const slowTools = () => {
+      const usage = gate(), prs = gate();
+      c.setRules([['usage --json', { file: FIX('omp-usage.json'), delay: usage.ms }], ['pr list', { stdout: '[]', delay: prs.ms }], ...baseRules()]);
+      return { arrived: () => Promise.all([usage.arrived(), prs.arrived(2)]), held: () => [usage.held(), prs.held()], open: () => { usage.open(); prs.open(); } };
+    };
+    let slow = slowTools();
+    const first = c.home();
+    await slow.arrived();
+    await waitFor(() => wait.pending() === 2); // every other part is in: only the quota and the projects are still waited for, side by side
+    wait.fire(); // homeWaitMs is over
+    let h = await first;
+    assert.deepEqual(slow.held(), [1, 2]); // the reply came while both slow parts still ran
+    assert.deepEqual(h.accounts, []); // not ready yet: empty, the rest answers (updates, spend)
+    assert.deepEqual(h.projects, ['alpha', 'my.proj'].map((name) => ({ name, repo: null, branch: null, prs: null, lastRun: null, loading: true, git: GIT_NULL })));
+    assert.ok('spend' in h.totals && Array.isArray(h.totals.byHarness) && h.updates.omp);
+    slow.open();
+    h = await c.homeUntil((x) => x.accounts.length === 4 && x.projects[0].repo && x.totals.spend);
+    c.clock.t += 121e3; // both TTLs over, both tools slow again: the cached parts at once, no wait is asked for
+    slow = slowTools();
+    h = await c.home();
+    await slow.arrived(); // the refresh behind that reply: it cannot have ended before the reply, nobody has opened its gate
+    assert.deepEqual([h.accounts.length, h.projects.length, wait.pending()], [4, 2, 0]);
+    slow.open();
+  }, { homeWaitMs: wait.ms });
+});
+
+test('home and reset waits, the numbers of production: 8 s for a part with no value (the first listing 4 s), 25 s for fresh=1, 202 pending after 15 s, omp killed after 45 s', () => {
+  const numbers = [8e3, 4e3, 25e3, 15e3, 45e3].map((ms) => hand(ms));
+  const [home, listing, pull, reply, kill] = numbers;
+  return homeApp(async (c) => {
+    const usage = gate(), list = gate(), reset = gate();
+    c.setRules([['usage --json', { file: FIX('omp-usage.json'), delay: usage.ms }], ['usage reset --json', { file: FIX('omp-reset-list.json'), delay: list.ms }], ['usage reset openai-codex/4', { stdout: RESET_OK, delay: reset.ms }], ...baseRules()]);
+    const first = c.home();
+    await waitFor(() => home.pending() === 1 && listing.pending() === 1); // the quota and the listing, everything else is in
+    home.fire(); listing.fire();
+    assert.deepEqual((await first).accounts, []);
+    usage.open(); list.open();
+    await c.warm();
+    const again = gate();
+    c.setRules([['usage --json', { file: FIX('omp-usage.json'), delay: again.ms }], ...c.rules()]);
+    c.clock.t += 11e3;
+    const pulled = c.req('GET', '/api/home?fresh=1', { cookie: c.cookie });
+    await again.arrived();
+    await waitFor(() => pull.pending() === 1);
+    pull.fire();
+    assert.equal((await pulled).json.accounts[0].stale, true);
+    again.open();
+    await c.app.homeIdle();
+    const body = { accountId: 'openai-codex/4', requestId: '0f8f7a6e-1111-4222-8333-0000000000aa' };
+    const asked = c.reset(body);
+    await reset.arrived();
+    await reply.go();
+    assert.equal((await asked).status, 202);
+    const end = c.reset(body); // the app asks again: it joins the run
+    await waitFor(() => reply.pending() === 1);
+    await kill.go();
+    assert.deepEqual((await end).json, { result: 'error', message: RESET_MSG.error });
+  }, { homeWaitMs: undefined, homeFreshWaitMs: undefined, resetReplyMs: undefined, resetTimeoutMs: undefined, bodyMs: LIMIT }).finally(() => numbers.forEach((n) => n.off()));
+});
 
 test('home routes: auth on both, CSRF on the reset; nothing runs for a refused request', () => homeApp(async (c) => {
   await c.app.homeIdle(); // the start-up scan of the omp format guard has ended (its call is logged once its process runs)
@@ -4343,12 +4578,18 @@ test('POST /api/codex-reset: Codex only, validated, lock per account, the same r
   assert.deepEqual([unknown.status, unknown.json], [404, { error: 'unknown_account' }]); // not not_found (an older server's unknown route)
   assert.equal(c.toolCalls('usage reset openai').length, 0);
   // two confirms at once for one account: one runs, the other is refused
-  c.setRules([['usage reset openai-codex/4', { stdout: RESET_OK, delay: 400 }], ...baseRules()]);
-  const [a, b] = await Promise.all([c.reset({ accountId: 'openai-codex/4', requestId: id(3) }), c.reset({ accountId: 'openai-codex/4', requestId: id(4) })]);
-  assert.deepEqual([a.status, a.json], [200, { result: 'reset', message: RESET_MSG.reset }]);
+  const slow = gate();
+  c.setRules([['usage reset openai-codex/4', { stdout: RESET_OK, delay: slow.ms }], ...baseRules()]);
+  const two = [3, 4].map((n) => c.reset({ accountId: 'openai-codex/4', requestId: id(n) }).then((r) => ({ ...r, n }))); // either may reach the server first
+  await slow.arrived();
+  const b = await Promise.race(two);
   assert.deepEqual([b.status, b.json], [409, { error: 'in_progress' }]);
+  assert.equal(slow.held(), 1); // refused while the other one still ran
+  slow.open();
+  const a = (await Promise.all(two)).find((r) => r.n !== b.n);
+  assert.deepEqual([a.status, a.json], [200, { result: 'reset', message: RESET_MSG.reset }]);
   // a retry of the same request (the app lost the answer): the same answer, omp is not run again
-  const again = await c.reset({ accountId: 'openai-codex/4', requestId: id(3) });
+  const again = await c.reset({ accountId: 'openai-codex/4', requestId: id(a.n) });
   assert.deepEqual([again.status, again.json], [200, a.json]);
   assert.equal(c.toolCalls('usage reset openai-codex/4').length, 1);
   // the same requestId twice at once: one run, both get its answer
@@ -4366,7 +4607,7 @@ test('POST /api/codex-reset: Codex only, validated, lock per account, the same r
   assert.equal(c.toolCalls('usage reset openai-codex/4').length, 3);
 }));
 
-test('POST /api/codex-reset: errors are not kept (a retry runs omp again); a kill is unconfirmed; every run clears the quota cache', () => homeApp(async (c) => {
+test('POST /api/codex-reset: errors are not kept (a retry runs omp again); a kill is unconfirmed; every run clears the quota cache', () => { const kill = hand(); return homeApp(async (c) => {
   const id = '0f8f7a6e-1111-4222-8333-000000000077', body = { accountId: 'openai-codex/4', requestId: id };
   const runs = () => c.toolCalls('usage reset openai-codex/4').length;
   await c.warm();
@@ -4381,25 +4622,35 @@ test('POST /api/codex-reset: errors are not kept (a retry runs omp again); a kil
   assert.deepEqual([ok.json.result, runs()], ['reset', 2]);
   assert.deepEqual([(await c.reset(body)).json.result, runs()], ['reset', 2]); // kept now
   // killed at the timeout: the redeem may have gone out, "not confirmed", and the quota is read again
-  c.setRules([['usage reset openai-codex/4', { stdout: RESET_OK, delay: 3000 }], ...baseRules()]);
-  const k = await c.reset({ ...body, requestId: `${id}-k` });
+  const stuck = gate();
+  c.setRules([['usage reset openai-codex/4', { stdout: RESET_OK, delay: stuck.ms }], ...baseRules()]);
+  const killed = c.reset({ ...body, requestId: `${id}-k` });
+  await stuck.arrived();
+  assert.equal(kill.fire(), 1); // resetTimeoutMs is over while omp still runs; the runs above never met it
+  const k = await killed;
   assert.deepEqual([k.status, k.json], [200, { result: 'error', message: RESET_MSG.error }]);
   const before = c.toolCalls('usage --json').length;
   await c.home();
   assert.equal(c.toolCalls('usage --json').length, before + 1);
-}, { resetTimeoutMs: 500 }));
+}, { resetTimeoutMs: kill.ms }); });
 
-test('after a reset the reset counts wait for the new listing; a listing that is late or fails marks the accounts stale until one lands', () => homeApp(async (c) => {
+test('after a reset the reset counts wait for the new listing; a listing that is late or fails marks the accounts stale until one lands', () => { const homeWaitMs = newMs(), listingWait = hand(homeWaitMs / 2); return homeApp(async (c) => {
   const body = { accountId: 'openai-codex/4', requestId: '0f8f7a6e-1111-4222-8333-000000000099' };
   await c.warm();
   assert.equal((await c.home()).accounts[3].resets.available, 1);
   const spent = JSON.parse(fs.readFileSync(FIX('omp-reset-list.json'), 'utf8'));
   for (const a of spent.accounts) if (a.provider === 'openai-codex') { a.redeemableCount = 0; a.availableCount = 0; }
-  // the listing after the reset is slower than homeWait / 2 (and than homeWait); it lands in the background
-  c.setRules([['usage reset --json', { stdout: JSON.stringify(spent), delay: 1500 }], ...baseRules()]);
+  // the listing after the reset is slower than homeWait / 2; it lands in the background
+  const late = gate();
+  c.setRules([['usage reset --json', { stdout: JSON.stringify(spent), delay: late.ms }], ...baseRules()]);
   assert.equal((await c.reset(body)).json.result, 'reset');
-  let cx = (await c.home()).accounts[3];
-  assert.deepEqual([cx.resets.available, cx.stale], [1, true]); // not ready within homeWait: the old count, marked stale
+  const reply = c.home();
+  await late.arrived();
+  await listingWait.go();
+  let cx = (await reply).accounts[3];
+  assert.equal(late.held(), 1);
+  assert.deepEqual([cx.resets.available, cx.stale], [1, true]); // not ready within its wait: the old count, marked stale
+  late.open();
   cx = (await c.homeUntil((h) => !h.accounts[3].stale)).accounts[3];
   assert.equal(cx.resets.available, 0); // once the new listing has landed: its count, not the old one
   // the listing fails after a reset: the old count is shown marked stale until a listing fetched after the reset lands
@@ -4413,33 +4664,45 @@ test('after a reset the reset counts wait for the new listing; a listing that is
   c.clock.t += 61e3; // the listing's retry delay after its failure is over
   cx = (await c.homeUntil((h) => !h.accounts[3].stale && h.accounts[3].resets.available === 0)).accounts[3];
   assert.deepEqual([cx.resets.available, cx.stale], [0, false]);
-}, { homeWaitMs: 600 }));
+}, { homeWaitMs }); });
 
-test('two resets close together: a listing fetched before the second reset never gives its count as fresh', () => homeApp(async (c) => {
+test('two resets close together: a listing fetched before the second reset never gives its count as fresh', () => { const homeWaitMs = newMs(), listingWait = hand(homeWaitMs / 2); return homeApp(async (c) => {
   const id = (n) => `0f8f7a6e-1111-4222-8333-0000000001${n}0`;
   await c.warm();
+  const lists = c.ended('usage reset --json');
   const spent = JSON.parse(fs.readFileSync(FIX('omp-reset-list.json'), 'utf8'));
   for (const a of spent.accounts) if (a.provider === 'openai-codex') { a.redeemableCount = 0; a.availableCount = 0; }
   // reset A; the refresh after it waits for listing L1, which is slow and still says 1 (it predates reset B)
-  c.setRules([['usage reset --json', { file: FIX('omp-reset-list.json'), delay: 3000 }], ...baseRules()]); // lands well after reset B
+  const L1 = gate(), L2 = gate();
+  c.setRules([['usage reset --json', { file: FIX('omp-reset-list.json'), delay: L1.ms }], ...baseRules()]);
   assert.equal((await c.reset({ accountId: 'openai-codex/4', requestId: id(1) })).json.result, 'reset');
   c.clock.t += 1000;
-  const h1 = await c.home(); // Q1 starts and waits for L1
-  assert.equal(h1.accounts[3].stale, true);
+  const r1 = c.home(); // Q1 starts and waits for L1
+  await L1.arrived();
+  await listingWait.go();
+  assert.equal((await r1).accounts[3].stale, true);
   c.clock.t += 1000;
-  // reset B ends while L1 is still running; after it the listing says 0, slowly (longer than homeWait)
-  c.setRules([['usage reset --json', { stdout: JSON.stringify(spent), delay: 1500 }], ...baseRules()]);
-  assert.equal((await c.reset({ accountId: 'openai-codex/4', requestId: id(2) })).json.result, 'reset');
-  await new Promise((res) => setTimeout(res, 4000)); // L1 lands (its refresh was dropped by reset B) before the next poll
+  // reset B ends while L1 is still running; after it the listing says 0, and it is slow too
+  c.setRules([['usage reset --json', { stdout: JSON.stringify(spent), delay: L2.ms }], ...baseRules()]);
+  const rb = c.reset({ accountId: 'openai-codex/4', requestId: id(2) });
+  await listingWait.go(); // it joined L1 for the account's target; the old listing has it
+  assert.equal((await rb).json.result, 'reset');
+  assert.equal(L1.held(), 1);
+  L1.open();
+  await waitFor(() => c.ended('usage reset --json') === lists + 1); // L1 has landed (its refresh was dropped by reset B) before the next poll
   // until the new listing lands every reply is stale or says 0; the old count 1 is never given as current
   const seen = [];
-  const h = await waitFor(async () => { const x = await c.home(); const a = x.accounts[3]; seen.push([a.resets.available, a.stale]); return !a.stale && x; });
+  const poll = async () => { const x = await c.home(); const a = x.accounts[3]; seen.push([a.resets.available, a.stale]); return !a.stale && x; };
+  for (let i = 0; i < 3; i++) { const p = poll(); await L2.arrived(); await listingWait.go(); assert.equal(await p, false, JSON.stringify(seen)); }
+  assert.equal(L2.held(), 1); // the three replies came while L2 still ran
+  L2.open();
+  const h = await waitFor(poll);
   assert.equal(h.accounts[3].resets.available, 0);
   assert.ok(!seen.some(([n, stale]) => n === 1 && !stale), JSON.stringify(seen));
   await c.app.homeIdle();
   c.clock.t += 20e3; // also later: the fresh 0 stays (no old count stored for 60 s)
   assert.deepEqual([(await c.home()).accounts[3].resets.available], [0]);
-}, { homeWaitMs: 600 }));
+}, { homeWaitMs }); });
 
 test('after a reset and a good listing, a later listing failure is handled as without a reset: not stale, 60 s TTL', () => homeApp(async (c) => {
   await c.warm();
@@ -4461,14 +4724,20 @@ test('after a reset and a good listing, a later listing failure is handled as wi
   await c.home();
   await c.app.homeIdle();
   assert.equal(c.toolCalls('usage --json').length, reads);
-}, { homeWaitMs: 600 }));
+}));
 
-test('cold start: a first listing slower than its wait gives ~ ids and no target; the real ids follow at the next reply and the quota is not read again', () => homeApp(async (c) => {
+test('cold start: a first listing slower than its wait gives ~ ids and no target; the real ids follow at the next reply and the quota is not read again', () => { const homeWaitMs = newMs(), listingWait = hand(homeWaitMs / 2); return homeApp(async (c) => {
   const ids = (h) => h.accounts.map((a) => a.id).join(' ');
-  c.setRules([['usage reset --json', { file: FIX('omp-reset-list.json'), delay: 1500 }], ...baseRules()]); // slower than homeWait / 2
-  let h = await c.home();
+  const list = gate();
+  c.setRules([['usage reset --json', { file: FIX('omp-reset-list.json'), delay: list.ms }], ...baseRules()]);
+  const first = c.home();
+  await list.arrived();
+  await listingWait.go(); // homeWait / 2 is over; the quota is waited for until it is there
+  let h = await first;
+  assert.equal(list.held(), 1); // the reply came while the listing still ran
   assert.match(ids(h), /^anthropic\/~[0-9a-f]{8} /); // no listing yet: ~ ids, no reset target
   assert.equal(h.accounts[3].resets.target, null);
+  list.open();
   await c.app.homeIdle(); await c.app.homeIdle(); // the listing has landed (the clock does not move)
   h = await c.home();
   assert.equal(ids(h), 'anthropic/1 anthropic/2 anthropic/3 openai-codex/4');
@@ -4479,18 +4748,25 @@ test('cold start: a first listing slower than its wait gives ~ ids and no target
   c.clock.t += 20e3; // built from the listing: the normal 60 s TTL
   await c.home(); await c.app.homeIdle();
   assert.equal(c.toolCalls('usage --json').length, reads);
-}, { homeWaitMs: 600 }));
+}, { homeWaitMs }); });
 
-test('cold start: a first listing that lands after its wait but before usage --json ends: real ids at the next reply', () => homeApp(async (c) => {
-  // listing wait 300 ms (homeWait / 2), listing 700 ms, usage --json 1.5 s
-  c.setRules([['usage reset --json', { file: FIX('omp-reset-list.json'), delay: 700 }], ['usage --json', { file: FIX('omp-usage.json'), delay: 1500 }], ...baseRules()]);
-  await c.home();
-  await c.app.homeIdle(); await c.app.homeIdle(); // the listing landed first, then usage --json ended
+test('cold start: a first listing that lands after its wait but before usage --json ends: real ids at the next reply', () => { const homeWaitMs = newMs(), listingWait = hand(homeWaitMs / 2); return homeApp(async (c) => {
+  const list = gate(), usage = gate();
+  c.setRules([['usage reset --json', { file: FIX('omp-reset-list.json'), delay: list.ms }], ['usage --json', { file: FIX('omp-usage.json'), delay: usage.ms }], ...baseRules()]);
+  const first = c.home();
+  await Promise.all([list.arrived(), usage.arrived()]);
+  await listingWait.go();
+  list.open();
+  await waitFor(() => c.ended('usage reset --json') === 1); // the listing landed first ...
+  assert.equal(usage.held(), 1);
+  usage.open(); // ... then usage --json ended
+  await first;
+  await c.app.homeIdle(); await c.app.homeIdle();
   c.setRules(baseRules()); // omp quick again; the clock does not move (no 15 s wait)
   const h = await c.home();
   assert.equal(h.accounts.map((a) => a.id).join(' '), 'anthropic/1 anthropic/2 anthropic/3 openai-codex/4');
   assert.equal(h.accounts[3].resets.target, 'openai-codex/4');
-}, { homeWaitMs: 600 }));
+}, { homeWaitMs }); });
 
 test('cold start: the first listing fails: ~ ids until the listing is asked again after its 60 s retry delay; then the ids are real at once', () => homeApp(async (c) => {
   c.setRules([['usage reset --json', { code: 1, stderr: 'down' }], ...baseRules()]);
@@ -4504,23 +4780,29 @@ test('cold start: the first listing fails: ~ ids until the listing is asked agai
   c.clock.t += 61e3;
   await c.home(); await c.app.homeIdle();
   assert.equal((await c.home()).accounts[3].resets.target, 'openai-codex/4'); // built from the listing as it landed
-}, { homeWaitMs: 600 }));
+}));
 
-test('POST /api/codex-reset: a slow reset is answered 202 pending; it finishes in the background and clears the quota cache', () => homeApp(async (c) => {
+test('POST /api/codex-reset: a slow reset is answered 202 pending; it finishes in the background and clears the quota cache', () => { const replyWait = hand(); return homeApp(async (c) => {
   const body = { accountId: 'openai-codex/4', requestId: '0f8f7a6e-1111-4222-8333-000000000088' };
   await c.warm();
-  c.setRules([['usage reset openai-codex/4', { stdout: RESET_OK, delay: 800 }], ...baseRules()]);
-  const p = await c.reset(body);
+  const slow = gate();
+  c.setRules([['usage reset openai-codex/4', { stdout: RESET_OK, delay: slow.ms }], ...baseRules()]);
+  const asked = c.reset(body);
+  await slow.arrived();
+  await replyWait.go(); // resetReplyMs is over
+  const p = await asked;
   assert.deepEqual([p.status, p.json], [202, { result: 'pending', message: RESET_MSG.pending }]);
   const other = await c.reset({ ...body, requestId: '0f8f7a6e-1111-4222-8333-000000000089' }); // the lock is still held
   assert.deepEqual([other.status, other.json], [409, { error: 'in_progress' }]);
+  assert.equal(slow.held(), 1); // both answers came while omp still ran
+  slow.open();
   await waitFor(() => c.logs.includes('codex-reset openai-codex/4 reset'));
   const quotaReads = c.toolCalls('usage --json').length;
   await c.home(); // the finished reset cleared the cache: this GET reads omp again
   assert.equal(c.toolCalls('usage --json').length, quotaReads + 1);
   const done = await c.reset(body); // the same requestId later: the kept final answer
   assert.deepEqual([done.status, done.json.result, c.toolCalls('usage reset openai-codex/4').length], [200, 'reset', 1]);
-}, { resetReplyMs: 200 }));
+}, { resetReplyMs: replyWait.ms }); });
 
 // ---------- A8: PATCH /api/sessions/<name> renames a session ----------
 const rename = (c, cookie, from, body, o = {}) => c.req('PATCH', `/api/sessions/${from}`, { cookie, body, ...o });
@@ -4690,17 +4972,20 @@ test('admin socket: new and meta over adminRequest; no paired device needed', ()
 }));
 
 test('admin socket: a client that goes away drops its queued new session (as an HTTP request that closes does)', () => withApp(async (c) => {
-  await withEnv({ FAKE_TMUX_DELAY_MS: '300' }, async () => {
+  const hold = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
     const first = adminRequest(c.configDir, { cmd: 'new', project: 'alpha', harness: 'omp' });
-    assert.ok(await until(() => c.app.stats().running === 1, 3000));
+    await hold.arrived();
     const sock = net.connect(adminPath(c.configDir));
     sock.on('error', () => {});
     sock.write(`${JSON.stringify({ cmd: 'new', project: 'my.proj', harness: 'omp' })}\n`);
-    assert.ok(await until(() => c.app.stats().waiting === 1, 3000)); // queued behind the first
+    assert.ok(await until(() => c.app.stats().waiting === 1)); // queued behind the first
     sock.destroy(); // fcode-new timed out, or Ctrl+C
-    assert.ok(await until(() => c.app.stats().waiting === 0, 3000)); // dropped from the queue at once
+    assert.ok(await until(() => c.app.stats().waiting === 0)); // dropped from the queue at once
+    assert.equal(hold.held(), 1); // while the first one still ran
+    hold.open();
     assert.deepEqual(await first, { ok: true, name: 'alpha-omp' });
-    await sleep(800);
+    await c.idle(); // nothing is queued or runs any more: it cannot come later
     assert.ok(!c.calls().some((x) => x.argv[0] === 'new-session' && x.argv[3] === 'my-proj-omp'), JSON.stringify(c.calls().map((x) => x.argv.slice(0, 4))));
   });
 }));
@@ -4783,8 +5068,10 @@ test('GET /api/home projects[].git: from git-sync.json; no file, a broken file o
   } finally { fs.rmSync(g.dir, { recursive: true, force: true }); }
 });
 
-// a fake fcode-git-sync: logs its start (and end) with the argv project, then ok (ends after 150 ms, exit 0), fail (exit 3) or hang
+// a fake fcode-git-sync: logs its start (and end) with the argv project, then ok (exit 0), fail (exit 3) or hold (runs until letGo(), then logs its end: it
+// can only do so when nobody has killed it)
 function syncTool(mode) {
+  const held = mode === 'hold' ? gate() : null;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-fsync-'));
   const script = path.join(dir, 'sync.mjs');
   fs.writeFileSync(script, `import fs from 'node:fs';
@@ -4792,14 +5079,14 @@ const [file, mode, project] = process.argv.slice(2);
 const w = (what) => fs.appendFileSync(file, JSON.stringify({ what, project, pid: process.pid, at: Date.now() }) + '\\n');
 w('start');
 if (mode === 'fail') process.exit(3);
-if (mode === 'hang') setInterval(() => {}, 1000);
-else setTimeout(() => { w('end'); process.exit(0); }, mode === 'slow' ? 1200 : 150);
+setTimeout(() => { w('end'); process.exit(0); }, ${held ? held.ms : 1});
 `);
   const log = path.join(dir, 'sync.jsonl');
   const lines = () => { try { return fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
-  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const cleanup = () => { for (const l of lines()) try { process.kill(l.pid, 'SIGKILL'); } catch {} fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); };
-  return { dir, spec: [process.execPath, script, log, mode], lines, alive, cleanup };
+  const ends = () => lines().filter((l) => l.what === 'end').length;
+  const letGo = async (n = 1) => { held.open(); await waitFor(() => ends() === n, () => `${n} sync(s) end by themselves: ${JSON.stringify(lines())}`); };
+  const cleanup = () => { held?.open(); for (const l of lines()) try { process.kill(l.pid, 'SIGKILL'); } catch {} fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); };
+  return { dir, spec: [process.execPath, script, log, mode], lines, held: () => held.held(), letGo, cleanup };
 }
 const sessionCalls = (c, name) => c.calls().filter((x) => x.argv[0] === 'new-session' && x.argv[3] === name);
 
@@ -4853,50 +5140,53 @@ test('open fresh: a failing or missing fcode-git-sync never blocks the open; one
 });
 
 test('open fresh: a sync that hangs does not hold the open past the cap; the session is created and the sync is left running', async () => {
-  const s = syncTool('hang');
+  const s = syncTool('hold'), cap = hand();
   try {
     await withApp(async (c) => {
       const { cookie } = await c.login();
-      const t0 = Date.now();
-      const r = await c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'omp', fresh: true } });
-      const took = Date.now() - t0;
+      const asked = c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'omp', fresh: true } });
+      await waitFor(() => s.held() === 1);
+      assert.equal(sessionCalls(c, 'alpha-omp').length, 0); // it waits ...
+      await cap.go(); // ... until gitSyncMs is over
+      const r = await asked;
       assert.deepEqual([r.status, r.json.name], [200, 'alpha-omp']);
-      assert.ok(took >= 380 && took < 4000, `took ${took} ms`); // the cap is 400 ms here
-      assert.deepEqual(logsOf(c), ['git-sync alpha: not finished after 0.4 s, opening anyway']);
-      await sleep(500);
-      assert.ok(s.alive(s.lines()[0].pid), 'the server killed the sync'); // never killed: it ends by its own limits
-    }, { gitSync: s.spec, gitSyncMs: 400 });
+      assert.deepEqual(logsOf(c), [`git-sync alpha: not finished after ${cap.ms / 1000} s, opening anyway`]);
+      assert.equal(s.held(), 1); // the answer came while the sync still ran
+      await s.letGo(); // never killed: it ends by its own limits
+    }, { gitSync: s.spec, gitSyncMs: cap.ms });
   } finally { s.cleanup(); }
 });
 
 test('open fresh: the default cap is 8 s', async () => {
-  const s = syncTool('hang');
+  const s = syncTool('hold');
   try {
-    await withApp(async (c) => {
+    await withHand(8000, (cap) => withApp(async (c) => {
       const { cookie } = await c.login();
-      const t0 = Date.now();
-      const r = await c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'omp', fresh: true } });
-      const took = Date.now() - t0;
+      const asked = c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'omp', fresh: true } });
+      await waitFor(() => s.held() === 1);
+      await cap.go(); // a timer of exactly 8 s
+      const r = await asked;
       assert.deepEqual([r.status, r.json.name], [200, 'alpha-omp']);
-      assert.ok(took >= 7500 && took < 12000, `took ${took} ms`);
       assert.deepEqual(logsOf(c), ['git-sync alpha: not finished after 8 s, opening anyway']);
-      assert.ok(s.alive(s.lines()[0].pid));
-    }, { gitSync: s.spec });
+      assert.equal(s.held(), 1);
+      await s.letGo();
+    }, { gitSync: s.spec }));
   } finally { s.cleanup(); }
 });
 
 test('open fresh: fcode-new (the real CLI, 20 s budget) still gets its session name when the sync never exits: the cap is 8 s', async () => {
-  const s = syncTool('hang');
+  const s = syncTool('hold');
   try {
-    await withApp(async (c) => {
-      const t0 = Date.now();
-      const r = await newCli(c, 'alpha', 'omp');
-      const took = Date.now() - t0;
+    await withHand(8000, (cap) => withApp(async (c) => {
+      const asked = newCli(c, 'alpha', 'omp');
+      await waitFor(() => s.held() === 1);
+      await cap.go(); // the default cap of exactly 8 s, then the create: inside the 20 s of the CLI
+      const r = await asked;
       assert.deepEqual([r.status, r.stdout, r.stderr], [0, 'alpha-omp\n', '']);
-      assert.ok(took >= 7500 && took < 14000, `took ${took} ms`); // the default cap, then the create: far inside 20 s
       assert.deepEqual(logsOf(c), ['git-sync alpha: not finished after 8 s, opening anyway']);
-      assert.ok(s.alive(s.lines()[0].pid));
-    }, { gitSync: s.spec });
+      assert.equal(s.held(), 1);
+      await s.letGo();
+    }, { gitSync: s.spec }));
   } finally { s.cleanup(); }
 });
 
@@ -4912,73 +5202,76 @@ const abandonable = (c, cookie, project, harness) => {
 };
 
 test('open fresh: the client going away during the sync makes no session and leaves the sync running (HTTP and admin socket)', async () => {
-  const s = syncTool('hang');
+  const s = syncTool('hold'), cap = hand();
   try {
     await withApp(async (c) => {
       const { cookie } = await c.login();
       // HTTP: the app gives up
       const a = abandonable(c, cookie, 'alpha', 'omp');
-      assert.ok(await until(() => s.lines().length === 1, 5000));
-      const first = s.lines()[0].pid;
+      await waitFor(() => s.held() === 1 && cap.pending() === 1);
       a.rq.destroy();
-      await sleep(500);
-      assert.ok(s.alive(first), 'the sync of a closed request was killed');
+      await waitFor(() => c.got('POST', '/api/open')[0].over && cap.pending() === 0); // the server has seen it and waits no more
       // admin socket: fcode-new gives up (timeout, Ctrl+C)
       const sock = net.connect(adminPath(c.configDir));
       sock.on('error', () => {});
       sock.write(`${JSON.stringify({ cmd: 'new', project: 'my.proj', harness: 'claude' })}\n`);
-      assert.ok(await until(() => s.lines().length === 2, 5000));
-      const second = s.lines()[1].pid;
+      await waitFor(() => s.held() === 2 && cap.pending() === 1);
       sock.destroy();
-      await sleep(500);
-      assert.ok(s.alive(second), 'the sync of a closed admin socket was killed');
+      await waitFor(() => cap.pending() === 0);
+      await c.idle();
+      assert.equal(s.held(), 2, 'the sync of a closed request or admin socket was killed');
+      await s.letGo(2); // both end by themselves: neither got a signal
+      await c.idle();
       assert.equal(c.calls().filter((x) => x.argv[0] === 'new-session').length, 0, JSON.stringify(c.calls().map((x) => x.argv.slice(0, 4))));
       assert.deepEqual(logsOf(c), []); // a cancel is not a failure to report
-      assert.equal(c.app.stats().running + c.app.stats().waiting, 0);
-    }, { gitSync: s.spec, gitSyncMs: 10000 });
+    }, { gitSync: s.spec, gitSyncMs: cap.ms });
   } finally { s.cleanup(); }
 });
 
 test('open fresh: concurrent opens of one project share one sync (a later open syncs again)', async () => {
-  const s = syncTool('slow');
+  const s = syncTool('hold'), cap = hand();
   try {
     await withApp(async (c) => {
       const { cookie } = await c.login();
       const o = (project, harness) => c.req('POST', '/api/open', { cookie, body: { project, harness, fresh: true } });
-      const rs = await Promise.all([o('alpha', 'omp'), o('alpha', 'claude'), o('alpha', 'codex'), o('my.proj', 'omp')]);
+      const four = [o('alpha', 'omp'), o('alpha', 'claude'), o('alpha', 'codex'), o('my.proj', 'omp')];
+      await waitFor(() => cap.pending() === 4 && s.held() === 2); // all four wait, on two syncs
+      await s.letGo(2);
+      const rs = await Promise.all(four);
       assert.deepEqual(rs.map((r) => [r.status, r.json.name]), [[200, 'alpha-omp'], [200, 'alpha-claude'], [200, 'alpha-codex'], [200, 'my-proj-omp']]);
       assert.deepEqual(s.lines().map((x) => [x.what, x.project]).sort(), [['end', 'alpha'], ['end', 'my.proj'], ['start', 'alpha'], ['start', 'my.proj']]); // one per project
       assert.equal((await o('alpha', 'omp')).json.name, 'alpha-omp-2');
       assert.equal(s.lines().filter((x) => x.what === 'start').length, 3); // the sync had ended: a new one
-    }, { gitSync: s.spec });
+    }, { gitSync: s.spec, gitSyncMs: cap.ms });
   } finally { s.cleanup(); }
 });
 
 test('open fresh: an open while a sync still runs (even past an earlier open\'s cap) joins it: no second spawn, no kill', async () => {
-  const s = syncTool('hang');
+  const s = syncTool('hold');
   try {
-    await withApp(async (c) => {
+    await withHand(2500, (cap) => withApp(async (c) => {
       const { cookie } = await c.login();
       const a = abandonable(c, cookie, 'alpha', 'omp'), b = abandonable(c, cookie, 'alpha', 'claude');
-      assert.ok(await until(() => s.lines().length === 1, 5000));
-      await sleep(300); // both wait on the one sync
+      await waitFor(() => cap.pending() === 2 && s.held() === 1); // both wait on the one sync
       assert.equal(s.lines().length, 1);
-      const pid = s.lines()[0].pid;
       b.rq.destroy(); // one waiting open goes away: the other is not affected
-      await sleep(300);
-      assert.ok(s.alive(pid));
-      const ra = await a.done; // the cap (2.5 s) ends a's wait: its session is made, b's is not
+      await waitFor(() => cap.pending() === 1);
+      assert.equal(s.held(), 1);
+      cap.fire(); // the cap (2.5 s) ends a's wait: its session is made, b's is not
+      const ra = await a.done;
       assert.deepEqual([ra.status, ra.json.name], [200, 'alpha-omp']);
       assert.equal(sessionCalls(c, 'alpha-claude').length, 0);
       assert.deepEqual(logsOf(c), ['git-sync alpha: not finished after 2.5 s, opening anyway']);
-      assert.ok(s.alive(pid)); // still running after the cap
+      assert.equal(s.held(), 1); // still running after the cap
       // a new open: the sync is still running, so it joins (waits its own cap) instead of spawning another
-      const r = await c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'codex', fresh: true } });
+      const again = c.req('POST', '/api/open', { cookie, body: { project: 'alpha', harness: 'codex', fresh: true } });
+      await cap.go();
+      const r = await again;
       assert.deepEqual([r.status, r.json.name], [200, 'alpha-codex']);
       assert.equal(s.lines().length, 1);
-      assert.ok(s.alive(pid));
       assert.equal(logsOf(c).length, 1); // the warning is once per sync
-    }, { gitSync: s.spec, gitSyncMs: 2500 });
+      await s.letGo(); // the one sync has run all the time, to its own end
+    }, { gitSync: s.spec, gitSyncMs: cap.ms }));
   } finally { s.cleanup(); }
 });
 
@@ -5295,11 +5588,12 @@ const sysctlStub = () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-sysctl-'));
   fs.writeFileSync(path.join(dir, 'systemctl.mjs'), `import fs from 'node:fs';
 const d = ${JSON.stringify(dir)}, a = process.argv.slice(2);
+const slow = (f) => (fs.existsSync(d + f) ? Number(fs.readFileSync(d + f, 'utf8')) : 0); // the file holds the number of a gate
 fs.appendFileSync(d + '/calls.log', JSON.stringify(a) + '\\n');
-if (a[1] === 'is-active') setTimeout(() => { if (fs.existsSync(d + '/status-after')) fs.renameSync(d + '/status-after', d + '/status.json'); const s = fs.existsSync(d + '/state') ? fs.readFileSync(d + '/state', 'utf8') : 'inactive'; process.stdout.write(s + '\\n'); process.exit(s === 'active' ? 0 : 3); }, fs.existsSync(d + '/check-hang') ? 30000 : 0);
+if (a[1] === 'is-active') setTimeout(() => { if (fs.existsSync(d + '/status-after')) fs.renameSync(d + '/status-after', d + '/status.json'); const s = fs.existsSync(d + '/state') ? fs.readFileSync(d + '/state', 'utf8') : 'inactive'; process.stdout.write(s + '\\n'); process.exit(s === 'active' ? 0 : 3); }, slow('/check-hang'));
 else if (a[1] === 'start') {
   if (fs.existsSync(d + '/start-fail')) { process.stderr.write('SECRET-STDERR /etc/hidden'); process.exit(1); }
-  setTimeout(() => process.exit(0), fs.existsSync(d + '/start-hang') ? 30000 : fs.existsSync(d + '/start-slow') ? 400 : 0);
+  setTimeout(() => process.exit(0), slow('/start-hang'));
 }\n`);
   return {
     dir, systemctl: [process.execPath, path.join(dir, 'systemctl.mjs')],
@@ -5373,8 +5667,14 @@ test('POST /api/tools/update: a unit that is active or activating answers 409 ru
         assert.deepEqual([r.status, r.json], [409, { error: 'running' }], state);
       }
       assert.deepEqual(s.calls(), [IS_ACTIVE, IS_ACTIVE]); // never a start
-      s.set('state', 'inactive'); s.set('start-slow');
-      const two = await Promise.all([1, 2].map(() => c.req('POST', '/api/tools/update', { cookie })));
+      const start = gate();
+      s.set('state', 'inactive'); s.set('start-hang', String(start.ms));
+      const taps = [1, 2].map(() => c.req('POST', '/api/tools/update', { cookie }));
+      await start.arrived();
+      assert.equal((await Promise.race(taps)).status, 409); // while the start of the other one still runs
+      assert.equal(start.held(), 1);
+      start.open();
+      const two = await Promise.all(taps);
       assert.deepEqual(two.map((r) => r.status).sort(), [202, 409]);
       assert.equal(s.calls().filter((a) => a[1] === 'start').length, 1);
     }, { systemctl: s.systemctl });
@@ -5404,23 +5704,26 @@ test('POST /api/tools/update: systemctl failing or missing answers 500 {error:"s
 });
 
 test('/api/tools/update: a hanging systemctl is cut (is-active 4 s, start 8 s): the POST still answers inside the client\'s 15 s and the in-flight flag is cleared', async () => {
-  const s = sysctlStub();
+  const s = sysctlStub(), check = gate(), start = gate();
   try {
-    await withApp(async (c) => {
+    await withHand(4000, (checkCap) => withHand(8000, (startCap) => withApp(async (c) => {
       const { cookie } = await c.login();
-      s.set('check-hang'); s.set('start-hang');
-      const t0 = Date.now();
-      const r = await c.req('POST', '/api/tools/update', { cookie }); // is-active cut at 4 s (read as not running), then start cut at 8 s
-      const took = Date.now() - t0;
+      s.set('check-hang', String(check.ms)); s.set('start-hang', String(start.ms));
+      const asked = c.req('POST', '/api/tools/update', { cookie });
+      await check.arrived();
+      await checkCap.go(); // is-active is cut by a limit of exactly 4 s (read as not running) ...
+      await start.arrived();
+      await startCap.go(); // ... then start by one of exactly 8 s: 12 s in all
+      const r = await asked;
       assert.deepEqual([r.status, r.json], [500, { error: 'start failed' }]);
-      assert.ok(took >= 8e3 && took < 13e3, `took ${took} ms`);
       assert.ok(c.logs.some((l) => /^tools-update: exit /.test(l)));
-      const t1 = Date.now();
-      const g = await c.req('GET', '/api/tools/update', { cookie }); // the GET also answers inside the bound: is-active cut -> 503 busy, never "not running"
-      assert.deepEqual([g.status, g.json, Date.now() - t1 < 8e3], [503, { error: 'busy' }, true]);
+      const got = c.req('GET', '/api/tools/update', { cookie }); // the GET also answers inside the bound: is-active cut -> 503 busy, never "not running"
+      await checkCap.go();
+      const g = await got;
+      assert.deepEqual([g.status, g.json], [503, { error: 'busy' }]);
       fs.rmSync(path.join(s.dir, 'check-hang')); fs.rmSync(path.join(s.dir, 'start-hang'));
       assert.equal((await c.req('POST', '/api/tools/update', { cookie })).status, 202); // flag cleared
-    }, { systemctl: s.systemctl });
+    }, { systemctl: s.systemctl })));
   } finally { s.cleanup(); }
 });
 
@@ -5581,7 +5884,6 @@ if (plan.ignoreTerm) { // 'grand': only the grandchild ignores TERM
 setTimeout(() => process.exit(plan.exit ?? 0), plan.sleep ?? 0);
 `;
 const ADD_PUB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl fcode-o/r';
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 async function addApp(fn, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-add-'));
   fs.writeFileSync(path.join(dir, 'fake-add.mjs'), ADD_FAKE_SRC);
@@ -5769,7 +6071,8 @@ test('add project: detail is one clean line of at most 200 characters; tokens, U
 }));
 
 test('add project: one running job per name; a second POST joins it; another name or a finished job starts its own', () => addApp(async (c) => {
-  c.plan({ sleep: 700, lines: ['R CFG_ADDED'] });
+  const work = gate();
+  c.plan({ sleep: work.ms, lines: ['R CFG_ADDED'] });
   const a = (await c.add({ repo: 'o/r' })).json.job;
   assert.match(a, /^[0-9a-f]{32}$/);
   const b = await c.add({ repo: 'o/r' });
@@ -5781,6 +6084,8 @@ test('add project: one running job per name; a second POST joins it; another nam
   assert.ok(!('pubkey' in run.json) && !('keyUrl' in run.json));
   const d = (await c.add({ repo: 'o/r', name: 'second' })).json.job;
   assert.notEqual(d, a);
+  await work.arrived(2); // both run; everything above was answered while the first one did
+  work.open();
   assert.equal((await c.jobEnd(a)).state, 'done');
   await c.jobEnd(d);
   assert.equal(c.addCalls().length, 2); // one run per name
@@ -5790,37 +6095,40 @@ test('add project: one running job per name; a second POST joins it; another nam
   await c.jobEnd(e);
   assert.equal(c.addCalls().length, 3);
   // two POSTs at the same moment: one run
-  c.plan({ sleep: 300 });
+  const more = gate();
+  c.plan({ sleep: more.ms });
   const both = await Promise.all([c.add({ repo: 'o/q' }), c.add({ repo: 'o/q' }), c.add({ repo: 'o/q' })]);
+  more.open();
   assert.equal(new Set(both.map((x) => x.json.job)).size, 1);
   await c.jobEnd(both[0].json.job);
   assert.equal(c.addCalls().filter((x) => x.argv[1] === 'q').length, 1);
 }));
 
-test('add project: after the timeout the job is TIMEOUT and the whole process group is killed; the name is free again', () => addApp(async (c, dir) => {
-  c.plan({ sleep: 60e3, child: true, lines: ['R KEY_NEW'] });
-  const t0 = Date.now();
+test('add project: after the timeout the job is TIMEOUT and the whole process group is killed; the name is free again', () => { const deadline = hand(); return addApp(async (c, dir) => {
+  const work = gate();
+  c.plan({ sleep: work.ms, child: true, lines: ['R KEY_NEW'] });
   const id = (await c.add({ repo: 'o/r' })).json.job;
   assert.equal((await c.job(id)).json.state, 'running');
+  const child = Number(await waitFor(() => { try { return fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'); } catch { return ''; } }));
+  await work.arrived(); // the script and its child run, and never end by themselves
+  await deadline.go(); // addTimeoutMs is over
   const j = await c.jobEnd(id);
   assert.deepEqual([j.state, j.code], ['failed', 'TIMEOUT']);
-  assert.ok(Date.now() - t0 < 10e3, 'ended by the timeout, not by the script');
   assert.ok(!('pubkey' in j));
-  const child = Number(await waitFor(() => { try { return fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'); } catch { return ''; } }));
   if (process.platform !== 'win32') { // a process group (POSIX): the script's own child dies with it
-    await waitFor(() => !alive(child), 5000);
+    await waitFor(() => !alive(child));
   } else try { process.kill(child, 'SIGKILL'); } catch {} // Windows has no process groups here: only the script itself is ended
   assert.deepEqual(c.logs.filter((l) => l.startsWith('add-project')), ['add-project r TIMEOUT']);
   c.plan({});
   const again = (await c.add({ repo: 'o/r' })).json.job;
   assert.notEqual(again, id);
   assert.equal((await c.jobEnd(again)).code, 'ADDED');
-}, { addTimeoutMs: 3000 })); // far above a loaded box's node start-up: the second job (ADDED) must never meet the deadline
+}, { addTimeoutMs: deadline.ms }); }); // the second job (ADDED) never meets the deadline: the test does not let it come
 
 test('add project: closing the app ends a running script and its group', { skip: process.platform === 'win32' && 'process groups' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-add-'));
   fs.writeFileSync(path.join(dir, 'fake-add.mjs'), ADD_FAKE_SRC);
-  fs.writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({ sleep: 60e3, child: true }));
+  fs.writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({ sleep: 3600e3, child: true })); // no gate: close() opens them all, and the job must be running when it is stopped
   const c = await boot({ addScript: [process.execPath, path.join(dir, 'fake-add.mjs'), dir], addKillAfterS: 1 });
   try {
     const cookie = (await c.login()).cookie;
@@ -5828,7 +6136,7 @@ test('add project: closing the app ends a running script and its group', { skip:
     const child = Number(await waitFor(() => { try { return fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'); } catch { return ''; } }));
     assert.ok(alive(child));
     await c.close();
-    await waitFor(() => !alive(child), 5000);
+    await waitFor(() => !alive(child));
   } finally { try { const p = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8')); if (p > 0) process.kill(p, 'SIGKILL'); } catch {} fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
@@ -5855,10 +6163,12 @@ test('add project: the new project is in /api/home, /api/meta and /api/overview 
 }));
 
 test('add project: a job still running is never dropped by the 30 minute clean-up', () => addApp(async (c) => {
-  c.plan({ sleep: 600 });
+  const work = gate();
+  c.plan({ sleep: work.ms });
   const id = (await c.add({ repo: 'o/r' })).json.job;
   c.clock.t += 45 * 60e3;
   assert.equal((await c.job(id)).json.state, 'running');
+  work.open();
   assert.equal((await c.jobEnd(id)).state, 'done');
   assert.equal((await c.job(id)).status, 200); // 30 minutes count from its end
 }));
@@ -5936,8 +6246,13 @@ test('github repos: onBox is the project whose origin points at the repo, in eve
 }));
 
 test('github repos: the gh list is cached 60 s and shared by concurrent requests; onBox is read at every request', () => homeApp(async (c) => {
-  c.setRules([['api /user/repos', { stdout: ghRow('o/a', { updatedAt: '2026-01-01T00:00:00Z' }) + '\n' + ghRow('o/b') + '\n', delay: 150 }], ...baseRules()]);
-  const [x, y, z] = await Promise.all([ghRepos(c), ghRepos(c), ghRepos(c)]);
+  const slow = gate();
+  c.setRules([['api /user/repos', { stdout: ghRow('o/a', { updatedAt: '2026-01-01T00:00:00Z' }) + '\n' + ghRow('o/b') + '\n', delay: slow.ms }], ...baseRules()]);
+  const three = [ghRepos(c), ghRepos(c), ghRepos(c)];
+  await waitFor(() => c.got('GET', '/api/github/repos').length === 3); // all three are in while the one gh runs
+  await slow.arrived();
+  slow.open();
+  const [x, y, z] = await Promise.all(three);
   assert.deepEqual([x.status, y.status, z.status], [200, 200, 200]);
   assert.equal(ghCalls(c).length, 1);
   assert.deepEqual(x.json, y.json);
@@ -6036,17 +6351,18 @@ test('github repos: pages 1..3 of per_page=100, stopping at a short page; never 
 test('add project: the new project is in the first /api/home after the add, even when the refresh of the list is slow (cached ones stay, the new one is a loading card)', () => addApp(async (c) => {
   const before = await c.warm((h) => h.projects.length === 2 && h.projects.every((p) => !p.loading));
   assert.deepEqual(before.projects.map((p) => p.name), ['alpha', 'my.proj']);
-  // gh and git now answer slowly: a refresh of the list takes 3 s
-  c.setRules(baseRules().map(([k, v]) => (/remote get-url|rev-parse|pr list|run list|workflow list/.test(k) ? [k, { ...v, delay: 3000 }] : [k, v])));
+  // gh and git now answer slowly: a refresh of the list ends only when the test lets it
+  const slow = gate();
+  c.setRules(baseRules().map(([k, v]) => (/remote get-url|rev-parse|pr list|run list|workflow list/.test(k) ? [k, { ...v, delay: slow.ms }] : [k, v])));
   c.plan({ lines: ['R CFG_ADDED'], addProject: ABS });
   const j = await c.jobEnd((await c.add({ repo: 'o/fresh' })).json.job);
   assert.equal(j.code, 'ADDED');
-  const t0 = Date.now();
   const first = await c.home();
-  assert.ok(Date.now() - t0 < 2500, `answered at once, not after the slow refresh (${Date.now() - t0} ms)`);
+  await slow.arrived(); // the refresh behind it runs: it cannot have ended before the answer, nobody has opened its gate
   assert.deepEqual(first.projects.map((p) => [p.name, p.loading === true]), [['alpha', false], ['my.proj', false], ['fresh', true]]);
   assert.equal(first.projects[0].repo, 'owner/repo'); // the cached cards keep their data
   // the refresh went on in the background: a later reload has the new card filled in
+  slow.open();
   const later = await c.homeUntil((h) => h.projects.length === 3 && h.projects.every((p) => !p.loading));
   assert.deepEqual(later.projects.map((p) => p.name), ['alpha', 'my.proj', 'fresh']);
   // removing a project drops its card at once as well
@@ -6067,17 +6383,23 @@ test('add project: ended jobs are pruned on every submit, and at most 50 are kep
   assert.equal((await c.job(ids[0])).status, 404); // the oldest finished is gone
   assert.equal((await c.job(ids[54])).status, 200);
   // a running job is never the one dropped
-  c.plan({ sleep: 800 });
+  const slow = gate();
+  c.plan({ sleep: slow.ms });
   const run = (await c.add({ repo: 'o/slow' })).json.job;
-  for (let i = 0; i < 3; i++) { c.plan({ lines: [] }); await c.jobEnd((await c.add({ repo: `o/m${i}` })).json.job); c.plan({ sleep: 800 }); }
-  assert.equal((await c.job(run)).json.state === 'running' || (await c.job(run)).status === 200, true);
+  await slow.arrived();
+  c.plan({ lines: [] });
+  for (let i = 0; i < 3; i++) await c.jobEnd((await c.add({ repo: `o/m${i}` })).json.job);
+  assert.equal((await c.job(run)).json.state, 'running');
+  slow.open();
   await c.jobEnd(run);
   // the submit of a name that is running (answered with that job, nothing started) prunes too: only that job is left
-  c.plan({ sleep: 1500 });
+  const alone = gate();
+  c.plan({ sleep: alone.ms });
   const live = (await c.add({ repo: 'o/live' })).json.job;
   c.clock.t += 31 * 60e3;
   assert.equal((await c.add({ repo: 'o/live' })).json.job, live);
   assert.equal(c.app.stats().addJobs, 1);
+  alone.open();
   await c.jobEnd(live);
   // expired ones go on a submit, with no poll in between
   c.clock.t += 31 * 60e3;
@@ -6086,14 +6408,17 @@ test('add project: ended jobs are pruned on every submit, and at most 50 are kep
   assert.ok(c.app.stats().addJobs <= 2, `kept ${c.app.stats().addJobs}`); // only the new one (and, maybe, a job still ending)
 }));
 // the job's deadline and the server's stop, on a real server process (POSIX: process groups and ADD_WATCHDOG)
-async function addServerProc(fn, { timeoutMs = 2500, plan = { sleep: 120e3, child: true }, killAfter = 2 } = {}) { // killAfter: a watchdog outlives its job until then
+// deadline: when the job's time is over; kill: when the watchdog's kill-after is over. Both stand in the watchdog (another process) and come when the test opens them.
+async function addServerProc(fn, { plan = { child: true } } = {}) {
+  const deadline = gate(), kill = gate();
+  plan = { sleep: gate().ms, ...plan }; // the job never ends by itself
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-addp-'));
   fs.writeFileSync(path.join(dir, 'fake-add.mjs'), ADD_FAKE_SRC);
   fs.writeFileSync(path.join(dir, 'plan.json'), JSON.stringify(plan));
   const c0 = await freshDir();
   const port = await freePort();
   const child = spawn(process.execPath, [SERVER], { stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PC_CONFIG_DIR: c0.configDir, PC_PORT: String(port), PC_TMUX: JSON.stringify([process.execPath, FAKE]), FAKE_TMUX_DIR: path.join(c0.root, 'fake'), PC_ADD_TIMEOUT_MS: String(timeoutMs), ...(killAfter && { PC_ADD_KILL_AFTER_S: String(killAfter) }), PC_ADD_SCRIPT: JSON.stringify([process.execPath, path.join(dir, 'fake-add.mjs'), dir]) } });
+    env: { ...process.env, PC_CONFIG_DIR: c0.configDir, PC_PORT: String(port), PC_TMUX: JSON.stringify([process.execPath, FAKE]), FAKE_TMUX_DIR: path.join(c0.root, 'fake'), PC_ADD_TIMEOUT_MS: String(deadline.ms), PC_ADD_KILL_AFTER_S: String(kill.ms / 1000), PC_ADD_SCRIPT: JSON.stringify([process.execPath, path.join(dir, 'fake-add.mjs'), dir]) } });
   const listening = new Promise((resolve) => child.stdout.on('data', (d) => { if (String(d).includes('fcoding listening')) resolve(); }));
   const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
   const pids = () => { try { return Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8')); } catch { return 0; } };
@@ -6110,8 +6435,10 @@ async function addServerProc(fn, { timeoutMs = 2500, plan = { sleep: 120e3, chil
       fake = await waitFor(() => pidOf('ready-fake')); grand = await waitFor(() => pidOf('ready-grand'));
     } else grand = await waitFor(() => pids());
     assert.ok(alive(grand));
-    await fn({ child, exited, grand, fake, pid: child.pid, cookie, port, pidOf, dir });
+    const serverEnd = async () => { assert.ok(await until(() => child.exitCode !== null || child.signalCode !== null), 'the server did not exit'); return exited; };
+    await fn({ child, exited, serverEnd, grand, fake, pid: child.pid, cookie, port, pidOf, dir, deadline, kill });
   } finally {
+    for (const g of gates) g.open();
     for (const pid of [pids(), pidOf('ready-fake'), pidOf('ready-grand'), pidOf('watchdog.pid')]) if (pid > 0) { try { process.kill(pid, 'SIGKILL'); } catch {} } // SIGKILL ends a stopped process too
     try { child.kill('SIGKILL'); } catch {}
     await exited;
@@ -6120,22 +6447,23 @@ async function addServerProc(fn, { timeoutMs = 2500, plan = { sleep: 120e3, chil
   }
 }
 
-test('add project: the job ends by its own deadline after the server is killed (no stray process, no lock held for ever)', { skip: process.platform === 'win32' && 'POSIX' }, () => addServerProc(async ({ child, exited, grand }) => {
+test('add project: the job ends by its own deadline after the server is killed (no stray process, no lock held for ever)', { skip: process.platform === 'win32' && 'POSIX' }, () => addServerProc(async ({ child, exited, grand, deadline }) => {
+  await deadline.arrived(); // the watchdog's own clock runs
   child.kill('SIGKILL'); // a crash: nothing runs close(), the job's process group is left alone
   await exited;
   assert.ok(alive(grand), 'the job survives the crash for now');
-  await waitFor(() => !alive(grand), 15000); // the watchdog at 2.5 s: TERM to the group
+  assert.equal(deadline.held(), 1); // and so does its watchdog
+  deadline.open();
+  await waitFor(() => !alive(grand)); // TERM to the group
 }));
 
 test('add project: a stop of the service (SIGTERM, SIGINT) ends the running job and its group, then the process exits', { skip: process.platform === 'win32' && 'POSIX' }, async () => {
   for (const sig of ['SIGTERM', 'SIGINT']) {
-    await addServerProc(async ({ child, exited, grand }) => {
+    await addServerProc(async ({ child, serverEnd, grand }) => {
       child.kill(sig);
-      const r = await Promise.race([exited, new Promise((x) => setTimeout(x, 8000, 'hung'))]);
-      assert.notEqual(r, 'hung', `${sig}: the server did not exit`);
-      assert.equal(r.code, 0, sig);
-      await waitFor(() => !alive(grand), 5000); // the group got TERM from close()
-    }, { timeoutMs: 600e3 });
+      assert.equal((await serverEnd()).code, 0, sig);
+      await waitFor(() => !alive(grand)); // the group got TERM from close(): its own deadline has not come
+    });
   }
 });
 
@@ -6159,32 +6487,41 @@ const termQueued = (pid) => {
 };
 const addPosix = { skip: process.platform !== 'linux' && 'needs Linux (process groups, /proc)' };
 
-test('escalation (server): a job and a grandchild that ignore TERM are killed by the watchdog\'s kill-after after a server crash', addPosix, () => addServerProc(async ({ child, exited, fake, grand }) => {
-  const t0 = Date.now();
+test('escalation (server): a job and a grandchild that ignore TERM are killed by the watchdog\'s kill-after after a server crash', addPosix, () => addServerProc(async ({ child, exited, fake, grand, deadline, kill }) => {
+  await deadline.arrived();
   child.kill('SIGKILL'); // a crash: only the watchdog is left to enforce the deadline
   await exited;
-  await waitFor(() => terminatedPid(fake) && terminatedPid(grand), 2500 + 2000 + 2000 + 1500); // deadline 2.5 s + kill-after 2 s + 2 s
-  assert.ok(Date.now() - t0 >= 2000, 'not before the deadline'); // they ignored TERM: it took the deadline's TERM and then the KILL
-}, { timeoutMs: 2500, killAfter: 2, plan: { sleep: 120e3, ignoreTerm: true } }));
+  assert.ok(!terminatedPid(fake) && !terminatedPid(grand), 'not before the deadline');
+  deadline.open();
+  await kill.arrived(); // the TERM has gone out, the watchdog waits for its kill-after
+  assert.ok(!terminatedPid(fake) && !terminatedPid(grand), 'they ignore the TERM');
+  kill.open();
+  await waitFor(() => terminatedPid(fake) && terminatedPid(grand)); // the KILL
+}, { plan: { ignoreTerm: true } }));
 
 // the case uutils' timeout and an early-exiting watchdog both miss: the job itself ends on TERM, only its grandchild ignores it
-test('escalation (server): after a server crash a grandchild that ignores TERM still dies by the KILL, though its job ended on the TERM', addPosix, () => addServerProc(async ({ child, exited, fake, grand }) => {
-  const t0 = Date.now();
+test('escalation (server): after a server crash a grandchild that ignores TERM still dies by the KILL, though its job ended on the TERM', addPosix, () => addServerProc(async ({ child, exited, fake, grand, deadline, kill }) => {
+  await deadline.arrived();
   child.kill('SIGKILL');
   await exited;
-  await waitFor(() => terminatedPid(fake), 2500 + 2000); // the deadline's TERM ends the job
+  assert.ok(!terminatedPid(fake) && !terminatedPid(grand), 'not before the deadline');
+  deadline.open();
+  await waitFor(() => terminatedPid(fake)); // the deadline's TERM ends the job
+  await kill.arrived();
   assert.ok(!terminatedPid(grand), 'the grandchild outlives the TERM');
-  await waitFor(() => terminatedPid(grand), 2000 + 2000 + 1500); // the KILL at the deadline + kill-after
-  assert.ok(Date.now() - t0 >= 2000, 'not before the deadline');
-}, { timeoutMs: 2500, killAfter: 2, plan: { sleep: 120e3, ignoreTerm: 'grand' } }));
+  kill.open();
+  await waitFor(() => terminatedPid(grand)); // the KILL at kill-after
+}, { plan: { ignoreTerm: 'grand' } }));
 
 // ADD_WATCHDOG on its own. Not armed: the exit like timeout(1) (the job's code or signal; 127 when it cannot start). Armed (deadline or forwarded
 // TERM): never an exit before the KILL, and the KILL ends it as a signal
-const runWatchdog = (ms, job, { ready, capMs = 15000 } = {}) => new Promise((resolve) => {
-  const w = spawn(process.execPath, ['-e', ADD_WATCHDOG, String(ms), '1000', ...job], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+// ready: the TERM comes once that file is there. kill: a gate in the place of the 1 s of kill-after, opened once before() holds
+const runWatchdog = (ms, job, { ready, kill, before, capMs = LIMIT } = {}) => new Promise((resolve) => {
+  const w = spawn(process.execPath, ['-e', ADD_WATCHDOG, String(ms), String(kill?.ms ?? 1000), ...job], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
   let err = '';
   w.stderr.on('data', (d) => { err += d; });
   if (ready) waitFor(() => fs.existsSync(ready)).then(() => process.kill(w.pid, 'SIGTERM')); // the server's close(): TERM to the watchdog alone
+  if (kill) kill.arrived().then(() => waitFor(before)).then(kill.open, () => {});
   // a watchdog that never ends must not hang the run: the group dies and the row fails on `capped`
   let capped = false;
   const cap = setTimeout(() => { capped = true; try { process.kill(-w.pid, 'SIGKILL'); } catch {} }, capMs);
@@ -6216,8 +6553,8 @@ test('add watchdog: exit codes (normal, signal, cannot start) and, after a TERM,
     // `cmd; :` (no exec), and the job itself dies on the group TERM, so only the watchdog's group TERM can run the grandchild's trap
     const marker = path.join(tmp, 'marker'), ready6 = path.join(tmp, 'ready6'), g = path.join(tmp, 'g.sh');
     fs.writeFileSync(g, `trap ': > "${marker}"; exit 0' TERM; : > "${ready6}"; while :; do sleep 0.1; done\n`);
-    assert.deepEqual(await run(60e3, sh(`bash '${g}'; :`), { ready: ready6 }), { code: null, signal: 'SIGKILL' });
-    assert.ok(Date.now() - fs.statSync(ready6).mtimeMs >= 1000, 'row 6: not before kill-after after the TERM');
+    // the KILL is let go only when the grandchild has answered the TERM; without a group TERM it never does and the run is capped
+    assert.deepEqual(await run(60e3, sh(`bash '${g}'; :`), { ready: ready6, kill: gate(), before: () => fs.existsSync(marker) }), { code: null, signal: 'SIGKILL' });
     assert.ok(fs.existsSync(marker), 'row 6: the grandchild got the group TERM');
     assert.deepEqual(await run(60e3, ['/nonexistent/fcode-add']), { code: 127, signal: null });
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
@@ -6233,12 +6570,11 @@ test('add watchdog: a descendant forked while the TERM is handled still gets the
   try {
     // the trap ignores TERM first, so the descendant is born ignoring it (the TERM reaches the group once, from the watchdog)
     const job = sh(`trap "trap '' TERM; bash '${desc}' </dev/null >/dev/null 2>&1 & exit 0" TERM; : > '${ready}'; while :; do sleep 0.1; done`);
-    const { err, ...r } = await runWatchdog(60e3, job, { ready });
+    const { err, ...r } = await runWatchdog(60e3, job, { ready, kill: gate(), before: () => descPid() > 0 && !terminatedPid(descPid()) }); // the KILL is let go once the descendant runs
     assert.deepEqual(r, { code: null, signal: 'SIGKILL' }); // a capped run fails here
-    assert.ok(Date.now() - fs.statSync(ready).mtimeMs >= 1000, 'not before kill-after after the TERM');
     const pid = descPid();
     assert.ok(pid > 0, 'the descendant started');
-    await waitFor(() => terminatedPid(pid), 2000);
+    await waitFor(() => terminatedPid(pid));
   } finally {
     const pid = descPid();
     if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} }
@@ -6246,69 +6582,76 @@ test('add watchdog: a descendant forked while the TERM is handled still gets the
   }
 });
 
-test('escalation (server): a stop of the service forwards TERM through the watchdog and its kill-after kills a job that ignores it, the server exits 0', addPosix, () => addServerProc(async ({ child, exited, fake, grand }) => {
+test('escalation (server): a stop of the service forwards TERM through the watchdog and its kill-after kills a job that ignores it, the server exits 0', addPosix, () => addServerProc(async ({ child, serverEnd, fake, grand, kill }) => {
   child.kill('SIGTERM');
-  const r = await Promise.race([exited, new Promise((x) => setTimeout(x, 8000, 'hung'))]);
-  assert.notEqual(r, 'hung', 'the server did not exit');
-  assert.equal(r.code, 0);
-  await waitFor(() => terminatedPid(fake) && terminatedPid(grand), 2000 + 2000 + 1000); // kill-after 2 s + 2 s
-}, { timeoutMs: 600e3, killAfter: 2, plan: { sleep: 120e3, ignoreTerm: true } }));
+  assert.equal((await serverEnd()).code, 0);
+  await kill.arrived();
+  assert.ok(!terminatedPid(fake) && !terminatedPid(grand), 'they ignore the TERM');
+  kill.open();
+  await waitFor(() => terminatedPid(fake) && terminatedPid(grand)); // the KILL at kill-after
+}, { plan: { ignoreTerm: true } }));
 
 // the server's stop TERMs the watchdog alone. The watchdog and the job are stopped first, so a TERM from the server to the job's group would
 // stay queued in the stopped job (read from /proc, no timing); a SIGSTOP that is still pending is taken before a TERM (lower number first)
-test('escalation (server): the server\'s stop TERMs the watchdog alone; a stopped watchdog holds it, and after CONT it forwards the TERM and KILLs at kill-after', addPosix, () => addServerProc(async ({ child, exited, fake, grand, pidOf }) => {
+test('escalation (server): the server\'s stop TERMs the watchdog alone; a stopped watchdog holds it, and after CONT it forwards the TERM and KILLs at kill-after', addPosix, () => addServerProc(async ({ child, serverEnd, fake, grand, pidOf, kill }) => {
   const wd = pidOf('watchdog.pid'); assert.ok(wd > 0);
   process.kill(wd, 'SIGSTOP'); process.kill(fake, 'SIGSTOP');
   await waitFor(() => procState(wd) === 'T' && procState(fake) === 'T'); // a TERM that lands while the SIGSTOP is still pending is taken first (lower signal number), runs the handler and leaves no trace
   child.kill('SIGTERM'); // the server stops: close() → TERM
-  const r = await Promise.race([exited, new Promise((x) => setTimeout(x, 8000, 'hung'))]);
-  assert.notEqual(r, 'hung', 'the server did not exit');
-  assert.equal(r.code, 0);
+  assert.equal((await serverEnd()).code, 0);
   assert.ok(!termQueued(fake), 'a TERM reached the job while its watchdog was stopped: the server signalled the group'); // exact: kill(2) on the group queues the TERM before the server can exit, and a stopped process keeps it queued
   assert.ok(alive(fake) && alive(grand));
   process.kill(wd, 'SIGCONT');
-  await waitFor(() => termQueued(fake), 3000); // the watchdog forwards the TERM once armed
-  await waitFor(() => terminatedPid(fake) && terminatedPid(grand), 2000 + 2000); // the KILL at kill-after; SIGKILL ends a stopped process
-}, { timeoutMs: 600e3, killAfter: 2, plan: { sleep: 120e3, ignoreTerm: true } }));
+  await waitFor(() => termQueued(fake)); // the watchdog forwards the TERM once armed
+  kill.open();
+  await waitFor(() => terminatedPid(fake) && terminatedPid(grand)); // the KILL at kill-after; SIGKILL ends a stopped process
+}, { plan: { ignoreTerm: true } }));
 
-test('add project: after a normal TIMEOUT close no late SIGKILL is sent (the kill-grace timer is cleared when the watchdog is reaped)', () => addApp(async (c) => {
+test('add project: after a normal TIMEOUT close no late SIGKILL is sent (the kill-grace timer is cleared when the watchdog is reaped)', () => { const deadline = hand(), grace = hand(); return addApp(async (c, dir) => {
   const kills = []; const orig = process.kill;
   process.kill = (pid, sig) => { if (sig === 'SIGKILL') kills.push(pid); return orig.call(process, pid, sig); };
   try {
-    c.plan({ sleep: 60e3 });
-    const j = await c.jobEnd((await c.add({ repo: 'o/r' })).json.job);
-    assert.equal(j.code, 'TIMEOUT');
-    await new Promise((r) => setTimeout(r, 2000)); // past the 1000 ms grace (the watchdog's own KILL at 600 ms ends the job and clears it)
+    const work = gate();
+    c.plan({ sleep: work.ms });
+    const id = (await c.add({ repo: 'o/r' })).json.job;
+    await work.arrived();
+    const wd = Number(fs.readFileSync(path.join(dir, 'watchdog.pid'), 'utf8'));
+    await deadline.go();
+    assert.equal(grace.pending(), 1); // the backstop is set in the same step as the TERM
+    assert.equal((await c.jobEnd(id)).code, 'TIMEOUT');
+    await waitFor(() => !alive(wd)); // the watchdog's own KILL (kill-after 0.3 s) ends the job; the grace is not over
+    assert.ok(await until(() => grace.pending() === 0), 'the kill-grace timer is still set');
     assert.deepEqual(kills, [], 'a SIGKILL went to a group that was already gone');
   } finally { process.kill = orig; }
-}, { addTimeoutMs: 300, addKillAfterS: 0.3, addKillGraceMs: 1000 })); // kill-after < kill-grace, as in production
+}, { addTimeoutMs: deadline.ms, addKillAfterS: 0.3, addKillGraceMs: grace.ms }); }); // kill-after < kill-grace, as in production
 
 // the server's close() and its deadline timer TERM the watchdog alone; only the watchdog's term() TERMs the group, once armed. A stopped watchdog
 // (and a stopped job, so that a TERM stays queued in it and a pending one can be read from /proc) shows who sent what: the server must not
 // reach the job's group before the watchdog is armed, or the job's exit could be seen first and no KILL would follow.
-test('add project: at the deadline the server TERMs the watchdog alone; a stopped watchdog holds it, and after CONT it forwards the TERM and KILLs at kill-after', addPosix, () => addApp(async (c, dir) => {
+test('add project: at the deadline the server TERMs the watchdog alone; a stopped watchdog holds it, and after CONT it forwards the TERM and KILLs at kill-after', addPosix, () => { const deadline = hand(), kill = gate(); return addApp(async (c, dir) => {
   const pidIn = (f) => { try { return Number(fs.readFileSync(path.join(dir, f), 'utf8')) || 0; } catch { return 0; } };
-  c.plan({ sleep: 120e3, ignoreTerm: true });
+  c.plan({ sleep: gate().ms, ignoreTerm: true });
   const id = (await c.add({ repo: 'o/r' })).json.job;
   const fake = await waitFor(() => pidIn('ready-fake')), grand = await waitFor(() => pidIn('ready-grand')), wd = pidIn('watchdog.pid');
   try {
     assert.ok(wd > 0);
     process.kill(wd, 'SIGSTOP'); process.kill(fake, 'SIGSTOP');
     await waitFor(() => procState(wd) === 'T' && procState(fake) === 'T');
-    // the watchdog's own deadline starts after the server's timer: 'running' here means neither fired while the watchdog was running
-    assert.equal((await c.job(id)).json.state, 'running', 'the deadline came before the watchdog was stopped: box too slow to judge');
-    assert.equal((await c.jobEnd(id)).code, 'TIMEOUT'); // the server's timer ran; its TERM goes out in the same callback
+    assert.equal((await c.job(id)).json.state, 'running');
+    assert.equal(deadline.fire(), 1); // the server's timer; its TERM goes out in the same callback
+    assert.equal((await c.jobEnd(id)).code, 'TIMEOUT');
     assert.ok(!termQueued(fake), 'a TERM reached the job at the deadline while its watchdog was stopped: the server signalled the group');
     assert.ok(alive(grand));
     process.kill(wd, 'SIGCONT');
-    await waitFor(() => termQueued(fake), 3000); // the watchdog forwards it once armed
-    await waitFor(() => terminatedPid(fake) && terminatedPid(grand), 1000 + 2000); // the KILL at kill-after (addApp: 1 s)
+    await waitFor(() => termQueued(fake)); // the watchdog forwards it once armed
+    kill.open();
+    await waitFor(() => terminatedPid(fake) && terminatedPid(grand)); // the KILL at kill-after
   } finally { for (const p of [fake, grand, wd]) if (p > 0) { try { process.kill(p, 'SIGKILL'); } catch {} } }
-}, { addTimeoutMs: 3000 }));
+}, { addTimeoutMs: deadline.ms, addKillAfterS: kill.ms / 1000 }); });
 
 // a process in another group (a daemon) holds the job's stdout, so 'close' comes long after the watchdog was reaped ('exit'): from the reap on
 // the group id may be anyone's, and the server must send nothing to it
-test('add project: after the watchdog is reaped the server sends nothing to the job\'s group id, even while a process in another group still holds stdout', addPosix, () => addApp(async (c, dir) => {
+test('add project: after the watchdog is reaped the server sends nothing to the job\'s group id, even while a process in another group still holds stdout', addPosix, () => { const deadline = hand(), grace = hand(); return addApp(async (c, dir) => {
   const pidIn = (f) => { try { return Number(fs.readFileSync(path.join(dir, f), 'utf8')) || 0; } catch { return 0; } };
   const kills = []; const orig = process.kill;
   process.kill = (pid, sig) => { kills.push([pid, sig]); return orig.call(process, pid, sig); };
@@ -6317,17 +6660,18 @@ test('add project: after the watchdog is reaped the server sends nothing to the 
     const id = (await c.add({ repo: 'o/r' })).json.job;
     const wd = await waitFor(() => pidIn('watchdog.pid'));
     await waitFor(() => !fs.existsSync('/proc/' + wd)); // the watchdog exited 0 and was reaped; 'close' is pending: the daemon holds stdout
-    assert.equal((await c.job(id)).json.state, 'running', 'the deadline fired before the reap was observed: box too slow to judge'); // from here every deadline/grace signal is after the reap
+    assert.equal((await c.job(id)).json.state, 'running');
+    await deadline.go(); // from here every deadline/grace signal is after the reap
     const j = await c.jobEnd(id);
     assert.equal(j.code, 'TIMEOUT');
-    await sleep(1000); // past the 300 ms grace
+    await grace.go(); // and the grace is over too
     assert.deepEqual(kills.filter(([pid]) => pid < 0 || pid === wd), [], 'a signal went to the job\'s group id after the watchdog was reaped');
   } finally {
     process.kill = orig;
     const d = pidIn('daemon.pid');
     if (d > 0) { try { process.kill(d, 'SIGKILL'); } catch {} }
   }
-}, { addTimeoutMs: 3000, addKillGraceMs: 300 }));
+}, { addTimeoutMs: deadline.ms, addKillGraceMs: grace.ms }); });
 
 // ======================= v1.3.3: POST /api/projects/<name>/upload (CONTRACT A12) =======================
 const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 1, 2, 3]);
@@ -6419,7 +6763,7 @@ test('upload: a chunked body over 10 MiB is answered 413 while it is still being
 
 test('upload: a declared Content-Length over 10 MiB is 413 at once, before any of the body is read', () => withUpload(async (c, dirs, cookie) => {
   const r = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { req.destroy(); reject(new Error('no answer: the server waits for the body')); }, 8000);
+    const timer = setTimeout(() => { req.destroy(); reject(new Error('no answer: the server waits for the body')); }, LIMIT);
     const req = http.request({ host: '127.0.0.1', port: c.port, method: 'POST', path: upUrl('alpha'),
       headers: { 'X-PC': '1', Cookie: cookie, 'Content-Type': 'image/jpeg', 'Content-Length': UPLOAD_MAX + 1 } }, (res) => {
       const chunks = [];
@@ -6568,7 +6912,7 @@ test('upload: hideFromGit never runs twice at once (the two first uploads of one
   fs.promises.rename = async (a, b) => {
     if (!String(b).endsWith('.gitignore')) return orig.call(fs.promises, a, b);
     seen++; inFlight++; max = Math.max(max, inFlight);
-    try { await sleep(30); return await orig.call(fs.promises, a, b); } finally { inFlight--; }
+    try { await sleep(30); /* wall-clock: only makes an overlap easier to see, nothing waits for it */ return await orig.call(fs.promises, a, b); } finally { inFlight--; }
   };
   let rs;
   try { rs = await Promise.all([1, 2].map(() => upPost(c, cookie, 'alpha', JPG))); } finally { fs.promises.rename = orig; } // UPLOAD_SLOTS = 2: a third would be 429
@@ -6781,28 +7125,33 @@ test('upload: the other routes are unchanged (/api/send still types a short line
 }));
 
 // ---- 1.3.3 rework r2: request timeout, admission, session identity, exclude line and links, sweep ----
-test('upload: a body slower than the JSON bound still stores (the request timeout is long); the same slowness on a JSON route is cut', () => withUpload(async (c, dirs, cookie) => {
-  // test-only bounds through createApp: bodyMs 300 (15 s in production), uploadRequestMs 2000 (120 s); the server checks every 500 ms here
+test('upload: a body slower than the JSON bound still stores (the request timeout is long); the same slowness on a JSON route is cut', () => { const short = hand(), long = hand(); return withUpload(async (c, dirs, cookie) => {
+  // short: bodyMs (15 s in production), long: uploadRequestMs (120 s); each passes when the test says so
   const p = partialUpload(c, cookie, 'alpha', JPG);
-  await sleep(1200); // four times the JSON bound, inside the request timeout
+  await waitFor(() => long.pending() === 1); // admitted: its body has the long window now ...
+  assert.equal(short.pending(), 0); // ... in the place of the short one
   p.finish();
   const r = await p.done;
   assert.equal(r.status, 200, JSON.stringify(r));
   assert.ok(fs.existsSync(r.json.path));
   await mkAgent(c, cookie, 'w', 'shell');
   const body = Buffer.from(JSON.stringify({ text: 'hi', enter: false }));
-  const slowJson = (hold) => new Promise((resolve) => {
+  const slowJson = (meanwhile = async () => {}) => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port: c.port, method: 'POST', path: '/api/send/w',
       headers: { 'X-PC': '1', Cookie: cookie, 'Content-Type': 'application/json', 'Content-Length': body.length } }, (res) => { res.resume(); res.on('end', () => resolve({ status: res.statusCode })); });
     req.on('error', (e) => resolve({ error: e.code || e.message }));
     req.write(body.subarray(0, 5));
-    setTimeout(() => req.end(body.subarray(5)), hold);
+    meanwhile().then(() => req.end(body.subarray(5)), reject);
   });
-  const cut = await slowJson(1200);
+  const cut = await slowJson(async () => {
+    await waitFor(() => c.got('POST', '/api/send/w').length === 1 && short.pending() === 1);
+    short.fire(); // bodyMs is over and the body is not in
+    await waitFor(() => c.got('POST', '/api/send/w')[0].over);
+  });
   assert.equal(cut.status, undefined, 'a JSON body slower than the bound got an answer');
   assert.ok(cut.error, 'the connection is cut');
-  assert.equal((await slowJson(0)).status, 200); // a quick one is fine
-}, { uploadRequestMs: 2000, bodyMs: 300 }));
+  assert.equal((await slowJson()).status, 200); // a quick one is fine
+}, { uploadRequestMs: long.ms, bodyMs: short.ms }); });
 
 test('upload: at most 2 in flight: the third is 429 busy before it reads anything; slots come back after a success, an abort and every error path', () => withUpload(async (c, dirs, cookie) => {
   await mkAgent(c, cookie, 's', 'claude');
@@ -6928,14 +7277,13 @@ test('upload: the sweep goes on after one file fails to be deleted', () => withU
   assert.equal(old.filter((f) => fs.existsSync(f)).length, 1, 'only the one that failed is left'); // whichever the listing gave first
 }));
 
-test('upload: git is not run at all (a git that hangs does not delay the upload)', () => withUpload(async (c, dirs, cookie) => {
-  const t0 = Date.now();
-  const r = await upPost(c, cookie, 'alpha', JPG);
-  const took = Date.now() - t0;
+test('upload: git is not run at all (a git that hangs does not delay the upload)', () => { const git = gate(); return withUpload(async (c, dirs, cookie) => {
+  const n = ran.length;
+  const r = await upPost(c, cookie, 'alpha', JPG); // waiting for this git would never end: nobody opens its gate
   assert.equal(r.status, 200, r.text);
-  assert.ok(took < 5000, `took ${took} ms`);
+  assert.deepEqual([ran.slice(n).map((e) => e.line), git.came()], [[], 0]); // no tool was started at all
   assert.equal(fs.readFileSync(path.join(dirs.alpha, '.fcode', '.gitignore'), 'utf8'), '*\n');
-}, { git: [process.execPath, '-e', 'setTimeout(() => {}, 60000)', '--'] })); // the arguments the server adds come after `--`: they are the script's, not node's
+}, { git: [process.execPath, '-e', `setTimeout(() => {}, ${git.ms})`, '--'] }); }); // the arguments the server adds come after `--`: they are the script's, not node's
 
 // ---- 1.3.3 rework r3: short by default, long only when admitted; the client-gone check; refused uploads close the connection ----
 const upHead = (cookie, project, { session, type = 'image/jpeg', method = 'POST', pc = true, length } = {}) => [
@@ -6956,7 +7304,7 @@ function blast(c, head, { chunked = false, max = 48 << 20, size = 65536 } = {}) 
       for (let i = 0; i < 4 && !s.destroyed && sent < max; i++) { sent += piece.length; if (!s.write(frame)) return void s.once('drain', () => setTimeout(pump, 1)); }
       if (!s.destroyed && sent < max) setTimeout(pump, 1);
     };
-    const timer = setTimeout(() => { timedOut = true; s.destroy(); }, 8000);
+    const timer = setTimeout(() => { timedOut = true; s.destroy(); }, LIMIT);
     s.on('connect', () => { s.write(`${head.join('\r\n')}\r\n\r\n`); pump(); });
     s.on('data', (d) => { text += d; });
     s.on('error', () => {});
@@ -6977,10 +7325,10 @@ function assertRefused(r, status, maxRead) {
   assert.match(r.text, /\r\nconnection: close\r\n/i);
 }
 
-test('upload: every refused upload (429, 413 mid-stream, 401, 403, 404, 415, 405) is answered with Connection: close and the connection is cut; its unread body is not drained', () => withUpload(async (c, dirs, cookie) => {
+test('upload: every refused upload (429, 413 mid-stream, 401, 403, 404, 415, 405) is answered with Connection: close and the connection is cut; its unread body is not drained', () => { const long = hand(); return withUpload(async (c, dirs, cookie) => {
   const big = 50e6, small = 1 << 20; // the server takes in about 64 KiB of a refused body here; 1 MiB is far below the 48 MiB the client has ready
   const A = partialUpload(c, cookie, 'alpha', JPG), B = partialUpload(c, cookie, 'alpha', JPG);
-  await sleep(300); // both admitted: the next one is 429
+  await waitFor(() => long.pending() === 2); // both admitted: the next one is 429
   assertRefused(await blast(c, upHead(cookie, 'alpha', { length: big })), 429, small);
   A.req.destroy(); B.req.destroy();
   assert.ok(await until(async () => (await upPost(c, cookie, 'beta', JPG)).status === 200), 'slots come back');
@@ -6992,11 +7340,11 @@ test('upload: every refused upload (429, 413 mid-stream, 401, 403, 404, 415, 405
   assertRefused(await blast(c, upHead(cookie, 'alpha', { length: big, type: 'text/plain' })), 415, small);
   assertRefused(await blast(c, upHead(cookie, 'alpha', { length: big, method: 'PUT' })), 405, small);
   assert.equal((await upPost(c, cookie, 'alpha', JPG)).status, 200, 'the server is fine afterwards');
-}));
+}, { uploadRequestMs: long.ms }); });
 
-test('upload: a refused upload whose body has only just begun gets its answer (status, error code, Connection: close) and then the server closes the connection', () => withUpload(async (c, dirs, cookie) => {
+test('upload: a refused upload whose body has only just begun gets its answer (status, error code, Connection: close) and then the server closes the connection', () => { const long = hand(); return withUpload(async (c, dirs, cookie) => {
   const A = partialUpload(c, cookie, 'alpha', JPG), B = partialUpload(c, cookie, 'alpha', JPG);
-  await sleep(300); // both slots taken
+  await waitFor(() => long.pending() === 2); // both slots taken
   const L = { length: 5000 }; // declared, only 4 bytes of it are sent
   const got = [[429, 'busy', await blast(c, upHead(cookie, 'alpha', L), { max: 1, size: 4 })]];
   A.req.destroy(); B.req.destroy();
@@ -7013,57 +7361,72 @@ test('upload: a refused upload whose body has only just begun gets its answer (s
     assert.match(r.text, /\r\nconnection: close\r\n/i, `${status} ${error}`);
     assert.ok(r.text.includes(`{"error":"${error}"}`), `${status} ${error}: ${r.text.slice(-80)}`);
   }
-}));
+}, { uploadRequestMs: long.ms }); });
 
-test('upload: a refused request that trickles its body is cut at the short bound (bodyMs), never at the long one; an upload refused before its admission is closed at once', () => withUpload(async (c, dirs, cookie) => {
-  // test-only bounds: bodyMs 400, uploadRequestMs 4000 (15 s and 120 s in production)
-  const trickle = (head) => new Promise((resolve) => {
-    const t0 = Date.now(), s = net.connect(c.port, '127.0.0.1');
-    let text = '';
+test('upload: a refused request that trickles its body is cut at the short bound (bodyMs), never at the long one; an upload refused before its admission is closed at once', () => { const short = hand(), long = hand(); return withUpload(async (c, dirs, cookie) => {
+  // short: bodyMs, long: uploadRequestMs (15 s and 120 s in production); neither passes unless the test says so
+  const trickle = (head, meanwhile = async () => {}) => new Promise((resolve, reject) => {
+    const s = net.connect(c.port, '127.0.0.1');
+    let text = '', timedOut = false;
     const tick = setInterval(() => { if (!s.destroyed) s.write('x'); }, 50);
     s.on('connect', () => s.write(`${head.join('\r\n')}\r\n\r\n`));
     s.on('data', (d) => { text += d; });
     s.on('error', () => {});
-    s.on('close', () => { clearInterval(tick); clearTimeout(guard); resolve({ ms: Date.now() - t0, text }); });
-    const guard = setTimeout(() => s.destroy(), 6000);
+    s.on('close', () => { clearInterval(tick); clearTimeout(guard); resolve({ timedOut, text }); });
+    const guard = setTimeout(() => { timedOut = true; s.destroy(); }, LIMIT);
+    meanwhile(() => text).catch(reject);
   });
   const json = (cookie2, pc) => ['POST /api/send/x HTTP/1.1', 'Host: x', ...(pc ? ['X-PC: 1'] : []), ...(cookie2 ? [`Cookie: ${cookie2}`] : []), 'Content-Type: application/json', 'Content-Length: 100000000'];
   for (const [what, head, status] of [['401', json(undefined, true), 401], ['403', json(cookie, false), 403]]) {
-    const r = await trickle(head);
+    const r = await trickle(head, async (text) => {
+      await waitFor(() => text().includes(`HTTP/1.1 ${status}`)); // answered, the body is left unread
+      assert.deepEqual([short.pending(), long.pending()], [1, 0], `${what}: only the short bound holds it`);
+      short.fire();
+    });
     assert.ok(r.text.startsWith(`HTTP/1.1 ${status}`), `${what}: ${r.text.slice(0, 40)}`);
-    assert.ok(r.ms >= 300 && r.ms < 2500, `${what}: the connection lasted ${r.ms} ms`); // the 401/403 left the body unread; the 400 ms timer cuts it
+    assert.ok(!r.timedOut, `${what}: the connection outlived bodyMs`);
   }
-  const up = await trickle(upHead(undefined, 'alpha', { length: 100000000 }));
+  const up = await trickle(upHead(undefined, 'alpha', { length: 100000000 })); // no bound passes here: the server itself ends it
   assert.ok(up.text.startsWith('HTTP/1.1 401') && /connection: close/i.test(up.text), up.text.slice(0, 120));
-  assert.ok(up.ms < 2500, `a refused upload stayed ${up.ms} ms`);
-}, { bodyMs: 400, uploadRequestMs: 4000 }));
+  assert.ok(!up.timedOut, 'a refused upload stayed');
+}, { bodyMs: short.ms, uploadRequestMs: long.ms }); });
 
-test('upload: before it is admitted and checked the body has only the short window: a slow session list does not buy the long one', () => withUpload(async (c, dirs, cookie) => {
+test('upload: before it is admitted and checked the body has only the short window: a slow session list does not buy the long one', () => { const short = hand(), long = hand(); return withUpload(async (c, dirs, cookie) => {
   await mkAgent(c, cookie, 's', 'claude');
-  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'list-sessions': 900 }) }, async () => {
-    const t0 = Date.now();
+  const list = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'list-sessions': list.ms }) }, async () => {
     const p = partialUpload(c, cookie, 'alpha', JPG, { session: 's' }); // its body never comes
+    await list.arrived();
+    assert.deepEqual([short.pending(), long.pending()], [1, 0]);
+    short.fire(); // bodyMs is over
     const r = await p.done;
-    assert.ok(r.error && Date.now() - t0 < 2000, `an unfinished body was waited for ${Date.now() - t0} ms: ${JSON.stringify(r)}`); // cut at 400 ms, while the list was still running
-    await sleep(700); // the list ends, the upload sees the closed request and stops
+    assert.ok(r.error, `an unfinished body was waited for: ${JSON.stringify(r)}`);
+    assert.equal(list.held(), 1); // cut while the list was still running
+    list.open();
+    await c.idle(); // the list ends, the upload sees the closed request and stops
   });
   for (let i = 0; i < 3; i++) assert.equal((await upPost(c, cookie, 'alpha', JPG, { session: 's' })).status, 200, `slot ${i}`);
   // while an admitted upload (everything passed) keeps the long window: its body may take much longer than bodyMs
   const q = partialUpload(c, cookie, 'alpha', JPG, { session: 's' });
-  await sleep(1200); q.finish();
+  await waitFor(() => long.pending() === 1);
+  assert.equal(short.pending(), 0);
+  q.finish();
   assert.equal((await q.done).status, 200);
-}, { bodyMs: 400, uploadRequestMs: 4000 }));
+}, { bodyMs: short.ms, uploadRequestMs: long.ms }); });
 
 test('upload: a client that goes away while the session list is still running gives its slot back, twice; the next uploads are 200 (no leak)', () => withUpload(async (c, dirs, cookie) => {
   await mkAgent(c, cookie, 's', 'claude');
-  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'list-sessions': 800 }) }, async () => {
+  const list = gate();
+  await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'list-sessions': list.ms }) }, async () => {
     for (let i = 0; i < 2; i++) { // two slots: two leaks would block every later upload
       const p = partialUpload(c, cookie, 'alpha', JPG, { session: 's' });
-      await sleep(250); // admitted, the slow list is running
+      await list.arrived(i + 1); // admitted, the slow list is running
       p.req.destroy();
       await p.done;
+      await waitFor(() => c.got('POST', upUrl('alpha', 's'))[i].over); // the server has seen it
     }
-    await sleep(1300); // both slow lists have ended
+    list.open();
+    await c.idle(); // both slow lists have ended
   });
   for (let i = 0; i < 3; i++) assert.equal((await upPost(c, cookie, 'alpha', JPG, { session: 's' })).status, 200, `upload ${i}`);
   assert.equal((await upPost(c, cookie, 'beta', JPG)).status, 200);
@@ -7071,31 +7434,36 @@ test('upload: a client that goes away while the session list is still running gi
 
 test('upload: a client that goes away while the project stat is still running gives its slot back, twice; the next uploads are 200 (no leak)', () => withUpload(async (c, dirs, cookie) => {
   const realStat = fs.promises.stat; // the server and the test share this process: slow the stat of the alpha folder only
-  fs.promises.stat = async (p, ...a) => { if (p === dirs.alpha) await sleep(600); return realStat.call(fs.promises, p, ...a); };
+  let go, came = 0, ended = 0; const slow = new Promise((r) => { go = r; });
+  fs.promises.stat = async (p, ...a) => { if (p !== dirs.alpha) return realStat.call(fs.promises, p, ...a); came++; await slow; try { return await realStat.call(fs.promises, p, ...a); } finally { ended++; } };
   try {
     for (let i = 0; i < 2; i++) { // two slots: two leaks would block every later upload
       const p = partialUpload(c, cookie, 'alpha', JPG); // no session: the stat is the only await before the body
-      await sleep(200); // admitted, the slow stat is running
+      await waitFor(() => came === i + 1); // admitted, the slow stat is running
       p.req.destroy();
       await p.done;
+      await waitFor(() => c.got('POST', upUrl('alpha'))[i].over); // the server has seen it
     }
-    await sleep(1000); // both slow stats have ended
-  } finally { fs.promises.stat = realStat; }
+    go();
+    await waitFor(() => ended === 2); // both slow stats have ended
+  } finally { go(); fs.promises.stat = realStat; }
   for (let i = 0; i < 3; i++) assert.equal((await upPost(c, cookie, 'alpha', JPG)).status, 200, `upload ${i}`);
 }));
 
-test('upload: the per-request timer leaves a complete request alone: an SSE stream outlives bodyMs',() => withApp(async (c) => {
+test('upload: the per-request timer leaves a complete request alone: an SSE stream outlives bodyMs', () => { const short = hand(); return withApp(async (c) => {
   const { cookie } = await c.login();
   await mkSession(c, cookie);
   const s = await openStream(c.port, cookie);
   assert.equal(s.status, 200);
   let buf = ''; s.res.setEncoding('utf8'); s.res.on('data', (d) => { buf += d; });
   let closed = false; s.res.on('close', () => { closed = true; });
-  await sleep(1200); // four times bodyMs
+  assert.ok(await until(() => buf.includes('event: screen')));
+  short.fire(); // bodyMs is over, whether or not a timer still waits for it
+  setSession(c, 'work', { screen: 'later\n' });
+  assert.ok(await until(() => closed || buf.includes('later')), 'nothing more came'); // the stream lives on: a new screen still arrives
   assert.equal(closed, false, 'the stream was cut');
-  assert.ok(buf.includes('event: screen'));
   s.req.destroy();
-}, { bodyMs: 300 }));
+}, { bodyMs: short.ms }); });
 
 // ---------- /api/prefs (CONTRACT A13): project order + display names ----------
 const putPrefs = (c, cookie, body) => c.req('PUT', '/api/prefs', { cookie, body });
@@ -7278,7 +7646,7 @@ test('memo.fresh(wait, minAge): younger than minAge is not redone, older is refr
   await assert.rejects(e.fresh(100, 10e3), /failed recently/);
 });
 
-test('warm-up: from boot quota, listing, spend and projects are filled with no request; ticks inside the TTL start no refresh', () => homeApp(async (c) => {
+test('warm-up: from boot quota, listing, spend and projects are filled with no request; ticks inside the TTL start no refresh', () => { const tick = ticker(); return homeApp(async (c) => {
   await waitFor(() => c.toolCalls('pr list').length === 2 && c.toolCalls('usage --json').length === 1 && c.toolCalls('usage reset --json').length === 1);
   await c.app.homeIdle();
   const before = c.toolCalls().length;
@@ -7287,29 +7655,40 @@ test('warm-up: from boot quota, listing, spend and projects are filled with no r
   assert.ok(h.accounts[3].resets.target && !h.accounts[3].stale); // built from the listing
   assert.ok(h.totals.spend);
   assert.deepEqual(h.projects.map((p) => [p.repo, p.loading]), [['owner/repo', undefined], ['owner/repo', undefined]]);
-  await sleep(250); // many warm ticks
+  assert.equal(tick.pending(), 1);
+  for (let i = 0; i < 8; i++) tick.fire(); // eight warm ticks
+  await c.app.homeIdle(); // a refresh they had started would have ended (and logged its call) now
   assert.equal(c.toolCalls().length, before);
-}, { warmTickMs: 30, homeWaitMs: 3000 }));
+}, { warmTickMs: tick.ms }); });
 
-test('warm-up: a part past its TTL is refreshed by the timer with no request, one refresh at a time', () => homeApp(async (c) => {
+test('warm-up: a part past its TTL is refreshed by the timer with no request, one refresh at a time', () => { const tick = ticker(); const ticks = () => { for (let i = 0; i < 8; i++) assert.equal(tick.fire(), 1); }; return homeApp(async (c) => {
   await waitFor(() => c.toolCalls('pr list').length === 2 && c.toolCalls('usage --json').length === 1 && c.toolCalls('usage reset --json').length === 1);
   await c.app.homeIdle();
-  c.setRules([['usage --json', { file: FIX('omp-usage.json'), delay: 400 }], ...baseRules()]);
+  const slow = gate();
+  c.setRules([['usage --json', { file: FIX('omp-usage.json'), delay: slow.ms }], ...baseRules()]);
   c.clock.t += 61e3; // the quota TTL; the projects (2 min) and the listing (5 min) are not due
-  await waitFor(() => c.toolCalls('usage --json').length === 2);
-  await sleep(300); // the slow refresh still runs through several ticks: no second one starts
+  tick.fire();
+  await slow.arrived();
+  const runs = ran.length;
+  ticks(); // the slow refresh still runs through eight ticks ...
+  assert.equal(slow.held(), 1);
+  assert.equal(ran.length, runs); // ... and no second one starts (a tick starts its tools at once)
   assert.equal(c.toolCalls('usage --json').length, 2);
+  slow.open();
   await c.app.homeIdle();
-  await sleep(100);
+  ticks();
+  await c.app.homeIdle();
   assert.equal(c.toolCalls('usage --json').length, 2);
   assert.equal(c.toolCalls('pr list').length, 2);
   assert.equal(c.toolCalls('usage reset --json').length, 1);
   c.clock.t += 121e3; // now the projects too, one round of the two
+  ticks();
   await waitFor(() => c.toolCalls('pr list').length === 4);
   await c.app.homeIdle();
-  await sleep(100);
+  ticks();
+  await c.app.homeIdle();
   assert.equal(c.toolCalls('pr list').length, 4);
-}, { warmTickMs: 30, homeWaitMs: 3000 }));
+}, { warmTickMs: tick.ms }); });
 
 test('warm-up: a server that closed leaves nothing running (the process exits on its own)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-warm-'));
@@ -7321,7 +7700,7 @@ const app = createApp({ configDir: ${JSON.stringify(dir)}, tmux: bad, omp: bad, 
 await app.listen(0, '127.0.0.1');
 await new Promise((r) => setTimeout(r, 150));
 await app.close();`;
-    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 20000 });
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: LIMIT });
     assert.equal(r.error, undefined, String(r.error));
     assert.equal(r.status, 0, r.stderr);
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
@@ -7345,11 +7724,16 @@ test('GET /api/home?fresh=1: a burst makes one refresh per part, waits for it, a
   const h0 = await c.home();
   assert.ok(h0.projects[0].prs.length > 0);
   assert.equal(pct(h0), 7);
-  c.setRules([['usage --json', usageAt(42)], ['pr list', { stdout: '[]', delay: 300 }], ...baseRules()]);
+  const slow = gate();
+  c.setRules([['usage --json', usageAt(42)], ['pr list', { stdout: '[]', delay: slow.ms }], ...baseRules()]);
   c.clock.t += 11e3; // older than 10 s, well inside every TTL
-  const t0 = Date.now();
-  const burst = await Promise.all(Array.from({ length: 5 }, () => freshHome(c)));
-  assert.ok(Date.now() - t0 >= 250, 'the reply waited for the refresh');
+  let early = 0;
+  const pulls = Array.from({ length: 5 }, () => freshHome(c).then((h) => { early += slow.held() ? 1 : 0; return h; }));
+  await slow.arrived(2);
+  await waitFor(() => c.got('GET', '/api/home?fresh=1').length === 5);
+  slow.open();
+  const burst = await Promise.all(pulls);
+  assert.equal(early, 0, 'the reply waited for the refresh');
   for (const h of burst) assert.deepEqual([pct(h), h.projects[0].prs, h.projects[1].prs], [42, [], []]);
   assert.deepEqual(toolCounts(c), { usage: n0.usage + 1, listing: n0.listing + 1, pr: n0.pr + 2, guard: n0.guard + 1 }); // one per part (2 projects)
   const n1 = toolCounts(c);
@@ -7380,18 +7764,23 @@ test('GET /api/home without fresh=1 (or with any other value) changes nothing: t
   assert.equal(pct(await freshHome(c, '?fresh=1&fresh=0')), 55); // a repeated key: the first value decides
 }));
 
-test('GET /api/home?fresh=1: a slow or failing part gives its old value after the wait; the rest is fresh; no retry inside 10 s', () => homeApp(async (c) => {
+test('GET /api/home?fresh=1: a slow or failing part gives its old value after the wait; the rest is fresh; no retry inside 10 s', () => { const wait = hand(); return homeApp(async (c) => {
   await settleHome(c);
   const n0 = toolCounts(c);
-  c.setRules([['usage --json', { ...usageAt(42), delay: 4000 }], ['pr list', { stdout: '[]' }], ...baseRules()]);
+  const slow = gate();
+  c.setRules([['usage --json', { ...usageAt(42), delay: slow.ms }], ['pr list', { stdout: '[]' }], ...baseRules()]);
   c.clock.t += 11e3;
-  const t0 = Date.now();
-  let h = await freshHome(c);
-  assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`); // homeFreshWaitMs 1500: the reply does not wait for the 4 s quota
+  const pull = freshHome(c);
+  await slow.arrived();
+  await waitFor(() => wait.pending() === 1); // the other parts are in
+  wait.fire(); // homeFreshWaitMs is over
+  let h = await pull;
+  assert.equal(slow.held(), 1); // the reply does not wait for the slow quota
   assert.equal(pct(h), 7); // the old quota
   assert.ok(h.accounts.every((a) => a.stale === true)); // marked: not fresh
   assert.deepEqual(h.projects.map((p) => p.prs), [[], []]); // the other parts did refresh
   assert.equal(toolCounts(c).usage, n0.usage + 1);
+  slow.open();
   await c.app.homeIdle(); // the slow refresh lands
   assert.equal(pct(await c.home()), 42);
   // a failing refresh: the value stays, and a second pull inside 10 s does not try again
@@ -7407,15 +7796,15 @@ test('GET /api/home?fresh=1: a slow or failing part gives its old value after th
   c.clock.t += 6e3; // 11 s after the failure: one more try
   await freshHome(c);
   assert.equal(toolCounts(c).usage, n1.usage + 2);
-}, { homeFreshWaitMs: 1500 }));
+}, { homeFreshWaitMs: wait.ms }); });
 
-// a git that takes 150 ms and logs when it ran (same shape as fake-tmux's log)
+// a git that takes as long as the test says (FAKE_GIT_MS) and logs when it ran (same shape as fake-tmux's log)
 const SLOW_GIT_SRC = `import fs from 'node:fs';
 const t0 = Date.now(); const a = process.argv.slice(2).join(' ');
 setTimeout(() => {
   fs.appendFileSync(process.env.FAKE_GIT_LOG, JSON.stringify({ argv: a, t0, t1: Date.now() }) + '\\n');
   if (a.includes('rev-parse')) process.stdout.write('main\\n'); else if (a.includes('rev-list')) process.stdout.write('2\\n');
-}, 150);
+}, Number(process.env.FAKE_GIT_MS));
 `;
 
 test('GET /api/overview: git and tmux reads run in parallel (several in flight, never more than MAX_READS), the output keeps the config and tmux order', async () => {
@@ -7423,7 +7812,8 @@ test('GET /api/overview: git and tmux reads run in parallel (several in flight, 
   try {
     fs.writeFileSync(path.join(gitDir, 'git.mjs'), SLOW_GIT_SRC);
     const gitLog = path.join(gitDir, 'log.jsonl');
-    await withEnv({ FAKE_GIT_LOG: gitLog }, () => withApp(async (c) => {
+    const gits = gate(), captures = gate();
+    await withEnv({ FAKE_GIT_LOG: gitLog, FAKE_GIT_MS: String(gits.ms) }, () => withApp(async (c) => {
       const { cookie } = await c.login();
       const sess = ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'];
       for (const n of sess) assert.equal((await mkSession(c, cookie, n)).status, 201);
@@ -7432,21 +7822,20 @@ test('GET /api/overview: git and tmux reads run in parallel (several in flight, 
       for (const n of names) { projects[n] = path.join(c.root, n); fs.mkdirSync(projects[n]); }
       setProjects(c, projects);
       sess.forEach((n, i) => setSession(c, n, { activity: 1_700_000_100 + i, screen: `output of ${n}\n` }));
-      await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'capture-pane': 150 }) }, async () => {
+      await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'capture-pane': captures.ms }) }, async () => {
         const before = c.calls().length;
         const samples = [];
-        const iv = setInterval(() => samples.push(c.app.stats().reads), 5);
-        const t0 = Date.now();
-        const r = await c.req('GET', '/api/overview', { cookie });
-        const took = Date.now() - t0;
+        const iv = setInterval(() => samples.push(c.app.stats().reads), 5).unref();
+        const asked = c.req('GET', '/api/overview', { cookie });
+        // in series the second git (and the second capture) would only start when the first had ended, and nothing ends before two are there
+        const inParallel = async (g) => { await g.arrived(2); g.open(); };
+        await Promise.all([inParallel(gits), inParallel(captures)]);
+        const r = await asked;
         clearInterval(iv);
         assert.equal(r.status, 200, r.text);
         // the same answer a serial run gives: projects in config order with their git, sessions in tmux's order with their own screen
         assert.deepEqual(r.json.projects, names.map((name) => ({ name, branch: 'main', ahead: 2, diff: { files: 0, add: 0, del: 0 } })));
         assert.deepEqual(r.json.sessions.map((x) => [x.name, x.preview]), sess.map((n) => [n, `output of ${n}`]));
-        // 6 git rounds of 3 calls and 8 captures, 150 ms each: ~ 1.2 s four at a time, ~ 3.9 s in series plus the spawns.
-        // Process starts under load (Windows, a busy CI runner) add seconds, so the clock bound is loose; the overlap checks below are the proof.
-        assert.ok(took < 6000, `took ${took} ms`);
         const gitCalls = fs.readFileSync(gitLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
         const tmuxCalls = c.calls().slice(before).filter((x) => x.argv[0] === 'list-sessions' || (x.argv[0] === 'capture-pane' && !x.argv.includes('-S')));
         const caps = tmuxCalls.filter((x) => x.argv[0] === 'capture-pane');
@@ -7464,10 +7853,12 @@ test('GET /api/overview: a git round that ends in an error stops the job, gives 
   const { cookie } = await c.login();
   for (const n of ['s1', 's2', 's3']) await mkSession(c, cookie, n);
   const a = await c.login({}, 'victim');
-  await withEnv({ FAKE_TMUX_DELAY_MS: '150' }, async () => {
+  const hold = gate();
+  await withEnv({ FAKE_TMUX_DELAY_MS: String(hold.ms) }, async () => {
     const ov = c.req('GET', '/api/overview', { cookie: a.cookie });
-    assert.ok(await until(() => c.app.stats().running >= 1, 3000));
+    await hold.arrived();
     await adminRequest(c.configDir, { cmd: 'revoke', id: await c.deviceId('victim') });
+    hold.open();
     assert.equal((await ov).status, 401);
   });
   assert.ok(await until(() => c.app.stats().reads === 0 && c.app.stats().running === 0));
@@ -7503,16 +7894,21 @@ test('GET /api/overview: a cold overview and two screen reads at once all fit (1
   const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-sgit-'));
   try {
     fs.writeFileSync(path.join(gitDir, 'git.mjs'), SLOW_GIT_SRC);
-    await withEnv({ FAKE_GIT_LOG: path.join(gitDir, 'log.jsonl') }, () => withApp(async (c) => {
+    const gits = gate(), screens = gate();
+    await withEnv({ FAKE_GIT_LOG: path.join(gitDir, 'log.jsonl'), FAKE_GIT_MS: String(gits.ms) }, () => withApp(async (c) => {
       const { cookie } = await c.login();
       for (const n of ['s1', 's2', 's3']) assert.equal((await mkSession(c, cookie, n)).status, 201);
       const projects = {};
       for (const n of ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']) { projects[n] = path.join(c.root, n); fs.mkdirSync(projects[n]); }
       setProjects(c, projects);
-      await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': 700, 'capture-pane -S': 700 }) }, async () => {
+      await withEnv({ FAKE_TMUX_DELAYS: JSON.stringify({ 'display-message': screens.ms, 'capture-pane -S': screens.ms }) }, async () => {
         const ov = c.req('GET', '/api/overview', { cookie });
-        assert.ok(await until(() => c.app.stats().reads >= 3, 3000), 'the cold git phase took its extra slots');
-        const shots = await Promise.all([c.req('GET', '/api/screen/s1', { cookie }), c.req('GET', '/api/screen/s2', { cookie })]);
+        assert.ok(await until(() => c.app.stats().reads >= 3), 'the cold git phase took its extra slots');
+        const both = [c.req('GET', '/api/screen/s1', { cookie }), c.req('GET', '/api/screen/s2', { cookie })];
+        await screens.arrived(4); // two calls per screen, while the git phase still holds its slots
+        assert.ok(gits.held() >= 1);
+        screens.open(); gits.open();
+        const shots = await Promise.all(both);
         assert.deepEqual(shots.map((r) => r.status), [200, 200]);
         assert.equal((await ov).status, 200);
       });
@@ -7540,31 +7936,36 @@ test('prefs: an error after the rename (the directory fsync) is not a failure; a
 const resetsOf = (h) => h.accounts.find((a) => a.harness === 'codex').resets.available;
 const listingWith = (n, delay) => ({ stdout: fs.readFileSync(FIX('omp-reset-list.json'), 'utf8').replace('"availableCount": 1, "redeemableCount": 1', `"availableCount": ${n}, "redeemableCount": ${n}`), delay });
 
-test('GET /api/home?fresh=1: a slow reset listing does not hold back or age the quota: new numbers, not stale; the old reset count until the listing lands', () => homeApp(async (c) => {
+test('GET /api/home?fresh=1: a slow reset listing does not hold back or age the quota: new numbers, not stale; the old reset count until the listing lands', () => { const wait = hand(); return homeApp(async (c) => {
   await settleHome(c);
   assert.equal(resetsOf(await c.home()), 1);
-  c.setRules([['usage --json', usageAt(42)], ['usage reset --json', listingWith(3, 2000)], ...baseRules()]); // the listing takes 2 s, the wait is 1.5 s
+  const slow = gate();
+  c.setRules([['usage --json', usageAt(42)], ['usage reset --json', listingWith(3, slow.ms)], ...baseRules()]);
   c.clock.t += 11e3;
-  const t0 = Date.now();
-  let h = await freshHome(c);
-  const took = Date.now() - t0;
-  assert.ok(took >= 1300 && took < 2400, `took ${took} ms`); // the listing ran past the wait
+  const pull = freshHome(c);
+  await slow.arrived();
+  await waitFor(() => wait.pending() === 1); // only the listing is still waited for
+  wait.fire(); // homeFreshWaitMs is over
+  let h = await pull;
+  assert.equal(slow.held(), 1); // the listing ran past the wait
   assert.equal(pct(h), 42); // the quota is the new one ...
   assert.ok(h.accounts.every((a) => !a.stale)); // ... and not marked old
   assert.equal(resetsOf(h), 1); // the listing gave its old value (fresh: false inside the memo)
+  slow.open();
   await c.app.homeIdle(); // the slow listing lands
   h = await c.home();
   assert.deepEqual([resetsOf(h), pct(h), h.accounts.every((a) => !a.stale)], [3, 42, true]);
-}, { homeFreshWaitMs: 1500 }));
+}, { homeFreshWaitMs: wait.ms }); });
 
-test('GET /api/home?fresh=1: the quota and the reset listing are read side by side: 1.5 s + 1.5 s takes about 1.5 s', () => homeApp(async (c) => {
+test('GET /api/home?fresh=1: the quota and the reset listing are read side by side: both run at the same moment, neither waits for the other', () => homeApp(async (c) => {
   await settleHome(c);
-  c.setRules([['usage --json', { ...usageAt(42), delay: 1500 }], ['usage reset --json', listingWith(3, 1500)], ...baseRules()]);
+  const both = gate();
+  c.setRules([['usage --json', { ...usageAt(42), delay: both.ms }], ['usage reset --json', listingWith(3, both.ms)], ...baseRules()]);
   c.clock.t += 11e3;
-  const t0 = Date.now();
-  const h = await freshHome(c);
-  const took = Date.now() - t0;
-  assert.ok(took >= 1400 && took < 2700, `took ${took} ms`); // in series it would be 3 s and more
+  const pull = freshHome(c);
+  await both.arrived(2); // in series the second would only start when the first had ended
+  both.open();
+  const h = await pull;
   assert.deepEqual([resetsOf(h), pct(h), h.accounts.every((a) => !a.stale)], [3, 42, true]);
 }));
 
@@ -7581,7 +7982,7 @@ const addRunEnv = (vars) => envWith({ HOME: os.tmpdir(), PATH: `${path.dirname(p
 // group ('direct', which is what a tty does on Ctrl-C or a hangup). The watchdog and the job live in their own session (setsid), out of the caller's
 // group, so the cap must end both: it kills the caller's group and the job's group (the job writes its pgid to $FCODE_TEST_PGID, see addRunScript),
 // and resolves even when the pipes do not close.
-function runAddCli(env, { args = ['o/r', 'name'], via = 'parent', capMs = 20000, sendSig } = {}) {
+function runAddCli(env, { args = ['o/r', 'name'], via = 'parent', capMs = LIMIT, sendSig } = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const pgidFile = env.FCODE_TEST_PGID ?? (env.FCODE_ADD_SCRIPT ? path.join(path.dirname(env.FCODE_ADD_SCRIPT), 'job.pgid') : undefined);
@@ -7596,7 +7997,7 @@ function runAddCli(env, { args = ['o/r', 'name'], via = 'parent', capMs = 20000,
       resolve({ code, signal, out, err, ms: Date.now() - t0, sigAt, capped, rc: /^rc=(\d+)$/m.exec(out)?.[1] ?? null, bystander: /^bystander (\w+)$/m.exec(out)?.[1] ?? null });
     };
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { err += d; });
-    if (sendSig) waitFor(() => sendSig.when() && (via !== 'bg' || /^cli=\d+$/m.test(out)), capMs).then(() => {
+    if (sendSig) waitFor(() => sendSig.when() && (via !== 'bg' || /^cli=\d+$/m.test(out))).then(() => {
       sigAt = Date.now();
       process.kill(via === 'bg' ? Number(/^cli=(\d+)$/m.exec(out)[1]) : -p.pid, sendSig.sig);
     }).catch(() => {});
@@ -7642,7 +8043,7 @@ test('fcode-add CLI: the job\'s exit code, stdout, stderr and arguments pass thr
     }
     const ok = await runAddCli({ FCODE_ADD_SCRIPT: addRunScript(dir, 'echo "R OK"\n') });
     assert.deepEqual([ok.rc, ok.bystander], ['0', 'up']);
-    assert.ok(ok.ms < 8000, `${ok.ms} ms: a job that ends on its own must not wait for the deadline`);
+    assert.ok(!ok.capped, 'a job that ends on its own must not wait for the deadline (600 s, far behind the cap)');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -7653,36 +8054,56 @@ test('fcode-add CLI: the caller is a process-group leader (`ssh box fcode-add �
     assert.deepEqual([r.code, r.signal, r.out], [7, null, 'R DONE\n']);
     // and the deadline, as the same leader sees it: the watchdog's group KILL, 137 (or the signal itself), never 0, never 124
     const pidFile = path.join(dir, 'leader.pid');
-    const d = await runAddCli({ FCODE_ADD_SCRIPT: addRunScript(dir, `echo $$ > '${pidFile}'; trap '' TERM; while :; do sleep 0.1; done\n`), FCODE_ADD_TIMEOUT_S: '1', FCODE_ADD_KILL_AFTER_S: '1' }, { via: 'direct' });
+    const jobPid = () => { try { return Number(fs.readFileSync(pidFile, 'utf8')) || 0; } catch { return 0; } };
+    const over = addRunLimits();
+    const [d] = await Promise.all([
+      runAddCli({ FCODE_ADD_SCRIPT: addRunScript(dir, `trap '' TERM; echo $$ > '${pidFile}'; while :; do sleep 0.1; done\n`), ...over.env }, { via: 'direct' }),
+      over.run(() => jobPid() > 0, () => assert.ok(!terminatedPid(jobPid()), 'not before kill-after')),
+    ]);
     assert.ok(!d.capped);
     assert.deepEqual([d.code, d.signal], [137, null], d.out); // only the watchdog's group KILL: a KILLed CLI (no setsid) would show signal SIGKILL
-    assert.ok(d.ms >= 2000, `${d.ms} ms: not before the deadline + kill-after`);
-    await waitFor(() => terminatedPid(Number(fs.readFileSync(pidFile, 'utf8'))), 3000);
+    await waitFor(() => terminatedPid(jobPid()));
   } finally { killJobGroup(path.join(dir, 'job.pgid')); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// the two limits of the CLI, each a gate in the watchdog: run(ready, between) lets the deadline come once ready() holds, and kill-after once between() has looked
+function addRunLimits() {
+  const deadline = gate(), kill = gate();
+  return {
+    env: { FCODE_ADD_TIMEOUT_S: String(deadline.ms / 1000), FCODE_ADD_KILL_AFTER_S: String(kill.ms / 1000) },
+    run: async (ready, between) => {
+      try {
+        await deadline.arrived(); await waitFor(ready);
+        deadline.open();
+        await kill.arrived(); // the TERM has gone out
+        between();
+      } finally { deadline.open(); kill.open(); }
+    },
+  };
+}
 // the job forks a grandchild that ignores TERM (set before the exec, so the sleep is born ignoring it), waits until it exists, then idles; the job itself dies on a TERM
 const GRAND_JOB = `bash -c 'trap "" TERM; echo $$ > "$FCODE_TEST_PID.tmp" && mv "$FCODE_TEST_PID.tmp" "$FCODE_TEST_PID"; exec sleep 1000' </dev/null >/dev/null 2>&1 &
 while [ ! -s "$FCODE_TEST_PID" ]; do sleep 0.02; done
-echo "R WAITING"
+echo "R WAITING"; : > "$FCODE_TEST_PID.up"
 exec sleep 1000
 `;
-test('fcode-add CLI: the deadline TERMs the group and, kill-after later, KILLs it: a TERM-ignoring grandchild dies, exit 137 (not 124, not before 2 s), the caller\'s group is not signalled', addPosix, async () => {
+test('fcode-add CLI: the deadline TERMs the group and, kill-after later, KILLs it: a TERM-ignoring grandchild dies, exit 137 (not 124, not before kill-after), the caller\'s group is not signalled', addPosix, async () => {
   const dir = addRunDir('pc-addrun-');
   const pidFile = path.join(dir, 'grand.pid');
   const readPid = () => { try { return Number(fs.readFileSync(pidFile, 'utf8')) || 0; } catch { return 0; } };
   try {
-    const s = addRunScript(dir, GRAND_JOB);
-    const r = await runAddCli({ FCODE_ADD_SCRIPT: s, FCODE_ADD_TIMEOUT_S: '1', FCODE_ADD_KILL_AFTER_S: '1', FCODE_TEST_PID: pidFile });
+    const s = addRunScript(dir, GRAND_JOB), over = addRunLimits();
+    const [r] = await Promise.all([
+      runAddCli({ FCODE_ADD_SCRIPT: s, ...over.env, FCODE_TEST_PID: pidFile }),
+      over.run(() => fs.existsSync(`${pidFile}.up`), () => assert.ok(!terminatedPid(readPid()), 'the grandchild outlives the TERM')),
+    ]);
     assert.ok(!r.capped, 'the run hung');
     assert.equal(r.rc, '137', r.out);
     assert.match(r.out, /^R WAITING\n/);
-    assert.ok(r.ms >= 2000, `${r.ms} ms: not before deadline + kill-after`);
-    assert.ok(r.ms < 12000, `${r.ms} ms`);
     assert.equal(r.bystander, 'up', 'a process of the caller\'s group was killed: the watchdog\'s kill(0) reached the caller\'s group');
     const grand = readPid();
     assert.ok(grand > 0, 'the grandchild started');
-    await waitFor(() => terminatedPid(grand), 3000);
+    await waitFor(() => terminatedPid(grand));
   } finally {
     killJobGroup(path.join(dir, 'job.pgid'));
     const g = readPid(); if (g) { try { process.kill(g, 'SIGKILL'); } catch {} }
@@ -7750,7 +8171,7 @@ test('laptop $FcodeAddRun: execs ~/.local/bin/fcode-add, no timeout(1); the FCOD
   assert.doesNotMatch(snippet, /\btimeout\b/);
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-lapadd-'));
   try {
-    const run = (prefix, ...args) => spawnSync('bash', ['-c', prefix + snippet, 'fcode-add-test', ...args], { encoding: 'utf8', timeout: 10000, env: { PATH: process.env.PATH, HOME: home } });
+    const run = (prefix, ...args) => spawnSync('bash', ['-c', prefix + snippet, 'fcode-add-test', ...args], { encoding: 'utf8', timeout: LIMIT, env: { PATH: process.env.PATH, HOME: home } });
     // no CLI yet: the box is not installed or updated
     let r = run('', 'o/r', 'name');
     assert.deepEqual([r.status, r.stdout, r.stderr], [3, 'R NO_SCRIPT\n', '']);
@@ -7788,10 +8209,8 @@ for (const [sig, via] of [['SIGTERM', 'bg'], ['SIGINT', 'direct'], ['SIGHUP', 'd
       assert.ok(r.sigAt > 0, 'the signal was sent');
       if (via === 'bg') assert.deepEqual([r.rc, r.bystander], ['137', 'up'], r.out); // the caller's group (the bystander) is not signalled
       else assert.deepEqual([r.code, r.signal], [137, null], r.out);
-      const after = Date.now() - r.sigAt;
       assert.ok(r.ms - (r.sigAt - t0) >= 900, `${r.ms - (r.sigAt - t0)} ms after the signal: the KILL comes only at kill-after`);
-      assert.ok(after < 15000, `${after} ms`);
-      await waitFor(() => terminatedPid(readPid()), 3000);
+      await waitFor(() => terminatedPid(readPid()));
     } finally {
       killJobGroup(path.join(dir, 'job.pgid'));
       const g = readPid(); if (g) { try { process.kill(g, 'SIGKILL'); } catch {} }
@@ -8130,9 +8549,14 @@ test('--clip: a socket that is gone, a path that is no socket (refused) and a fo
 test('--clip: a laptop that never answers is given up after 10 s (same "not connected" message)', { skip: NO_SOCK }, () => withClip(async (k) => {
   const s = await k.serve(() => {}); // accepts, never answers
   mapTty(k.c.configDir, TTY, s.sock, TOKEN);
-  const r = await k.run();
-  k.expect(r, TTY, M_GONE);
-  assert.ok(r.ms >= 9000 && r.ms < 20000, `${r.ms} ms`);
+  const limit = gate(10000); // a limit of exactly 10 s in the CLI
+  try {
+    const asked = k.run();
+    await limit.arrived(); await waitFor(() => s.seen.length === 1);
+    assert.deepEqual(k.shown(), []); // it waits for the laptop
+    limit.open();
+    k.expect(await asked, TTY, M_GONE);
+  } finally { limit.off(); }
   assert.equal(s.seen.length, 1);
 }));
 
@@ -8331,13 +8755,16 @@ test('--clip: an admin server that never answers is given up after 15 s ("không
   const s = await k.serve(sendBody(200, PNG)); mapTty(cfg, TTY, s.sock, TOKEN);
   const asked = [];
   const adm = await fakeAdmin(cfg, seenByAdmin(asked));
+  const limit = gate(15000); // a limit of exactly 15 s in the CLI
   try {
-    const r = await k.run([TTY, 'work'], { cfg });
-    k.expect(r, TTY, 'Server FCode không trả lời kịp, thử lại');
-    assert.ok(r.ms >= 14000 && r.ms < 25000, `${r.ms} ms`);
+    const running = k.run([TTY, 'work'], { cfg });
+    await limit.arrived(); await waitFor(() => asked.length === 1);
+    assert.deepEqual(k.shown(), []); // it waits for the server
+    limit.open();
+    k.expect(await running, TTY, 'Server FCode không trả lời kịp, thử lại');
     assert.equal(asked.length, 1); assert.equal(asked[0].there, true);
     assert.deepEqual(fs.readdirSync(path.join(cfg, 'clip-in')), []);
-  } finally { await adm.close(); }
+  } finally { limit.off(); await adm.close(); }
 }));
 
 test('admin image: a symlinked or loose (not 700) clip-in folder is refused (bad_file): nothing in it is read, stored or deleted', { skip: NO_LINK }, () => withUpload(async (c, dirs, cookie) => {
@@ -8393,7 +8820,7 @@ function attachRun(t, { env = {}, node = true, tty = '/dev/pts/7', cfgName = 'cf
   assert.ok(text.includes('srv=/data/home/fcoding/server.mjs') && text.includes('find /tmp -maxdepth 1'), 'the attach script no longer has the two places this test patches');
   const script = path.join(root, 'fcode.sh'); fs.writeFileSync(script, text.replaceAll('/tmp', tmp).replace('srv=/data/home/fcoding/server.mjs', `srv='${srv}'`));
   const run = (more = {}) => {
-    const r = spawnSync('bash', ['-c', 'umask 0; exec bash "$0" "$@"', script, 'work'], { encoding: 'utf8', timeout: 20000,
+    const r = spawnSync('bash', ['-c', 'umask 0; exec bash "$0" "$@"', script, 'work'], { encoding: 'utf8', timeout: LIMIT,
       env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, LANG: 'C.UTF-8', PC_CONFIG_DIR: cfg, TMUX_LOG: log, FAKE_TTY: tty, ...env, ...more } });
     let out = ''; try { out = fs.readFileSync(log, 'utf8'); } catch {}
     const calls = out.split('-----\n').filter(Boolean).map((blk) => { const l = blk.split('\n').slice(0, -1); const tok = l.pop(); const last = l.pop(); return { args: l, clip: last.slice('@@clip='.length), tok: Number(tok.slice('@@tok='.length)) }; }); // tok = how many CLIP_TOKEN= variables (any name) tmux was started with
