@@ -6,7 +6,7 @@ Gồm ba phần: máy chủ nhỏ chạy trên máy Linux ("box"), app iPhone, v
 
 ## Cài đặt
 
-1. **Máy chủ**, trên box (cần Node 22 và tmux):
+1. **Máy chủ**, trên box (cần Node 22, tmux và thư mục `/data/home` mà bạn ghi được):
    ```sh
    git clone https://github.com/lkquoc2101/fcoding.git && cd fcoding && bash install.sh
    ```
