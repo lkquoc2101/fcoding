@@ -1,0 +1,19 @@
+# Answers one question: does GitHub start hosted jobs at the moment? Started by hand or by a script, which finds its own run by the name.
+# Always hosted: this workflow never looks at the variable CI_ON.
+name: flex-probe
+run-name: flex-probe ${{ inputs.nonce }}
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        description: random text of the caller
+        required: true
+        type: string
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: a hosted runner started this job
+        run: echo ok

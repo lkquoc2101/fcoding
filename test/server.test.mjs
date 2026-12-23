@@ -9054,3 +9054,65 @@ test('laptop $FcodeSh attach: a symlinked clip folder and an attach WITHOUT the 
   assert.equal(fs.existsSync(sock), true); // nor the socket it names
   assert.deepEqual(fs.readdirSync(outside), ['_dev_pts_7.json']);
 });
+
+// ======================= .github/workflows: which machine a run gets =======================
+const workflow = (f) => fs.readFileSync(path.join(here, '..', '.github', 'workflows', f), 'utf8').replaceAll('\r\n', '\n');
+// a small stand-in for GitHub's expressions, as far as the runs-on line uses them: a.b.c (a missing part is null), 'text', ( ), !, ==, !=, &&, ||.
+// Two texts are compared without letter case, unlike kinds as numbers (null 0, true 1, '' 0, other text and objects NaN, and NaN equals nothing);
+// && and || give the operand that decided; false, 0, '', null and NaN count as false.
+function evalExpression(text, ctx) {
+  const tokens = text.match(/'(?:[^']|'')*'|&&|\|\||[!=]=|[!()]|[\w.-]+|\S/g);
+  let i = 0;
+  const num = (v) => (v === null ? 0 : typeof v === 'object' ? NaN : Number(v));
+  const same = (a, b) => (typeof a === 'string' && typeof b === 'string' ? a.toUpperCase() === b.toUpperCase() : num(a) === num(b));
+  const unary = () => {
+    const t = tokens[i++];
+    if (t === '!') return !unary();
+    if (t === '(') { const v = or(); assert.equal(tokens[i++], ')'); return v; }
+    if (t?.[0] === "'") return t.slice(1, -1).replaceAll("''", "'");
+    assert.match(t ?? '', /^[a-z_][\w.-]*$/i, `unknown token ${t}`);
+    return t.split('.').reduce((o, k) => o?.[k] ?? null, ctx);
+  };
+  const equal = () => { let v = unary(); while (/^[!=]=$/.test(tokens[i])) { const not = tokens[i++] === '!=', w = unary(); v = same(v, w) !== not; } return v; };
+  const and = () => { let v = equal(); while (tokens[i] === '&&') { i++; const w = equal(); v = v && w; } return v; };
+  const or = () => { let v = and(); while (tokens[i] === '||') { i++; const w = and(); v = v || w; } return v; };
+  const v = or();
+  assert.equal(i, tokens.length, `not read to the end: ${tokens.slice(i).join(' ')}`);
+  return v;
+}
+
+test('server-tests.yml: our own machine only with CI_ON "ours" and our own code; a fork, a head repository that is gone and every doubt run GitHub hosted', () => {
+  const lines = [...workflow('server-tests.yml').matchAll(/^ +runs-on: (.*)$/gm)].map((m) => m[1]);
+  assert.equal(lines.length, 1); // one job
+  const expr = /^\$\{\{ (.*) \}\}$/.exec(lines[0])[1];
+  const pr = (head) => ({ event_name: 'pull_request', event: { pull_request: { head } } });
+  const events = { // name -> [the github context, may it run on our machine]
+    'push to main': [{ event_name: 'push', event: {} }, true],
+    'pull request, own branch': [pr({ repo: { full_name: 'owner/fcoding', fork: false } }), true],
+    'pull request, own branch, other letter case': [pr({ repo: { full_name: 'Owner/FCoding' } }), true], // GitHub's names have no letter case: it is the same repository
+    'pull request from a fork': [pr({ repo: { full_name: 'someone/fcoding', fork: true } }), false],
+    'pull request, head repository gone': [pr({ repo: null }), false],
+    'pull request, no head': [pr(null), false],
+    'pull request, empty name': [pr({ repo: { full_name: '' } }), false],
+    'another event': [{ event_name: 'workflow_dispatch', event: {} }, false],
+    'no event name': [{ event: {} }, false],
+  };
+  const values = { ours: true, OURS: true, '(unset)': false, '': false, hosted: false, true: false, 'ours ': false };
+  for (const [what, [github, own]] of Object.entries(events)) for (const [value, on] of Object.entries(values)) {
+    const got = evalExpression(expr, { github: { repository: 'owner/fcoding', ...github }, vars: value === '(unset)' ? {} : { CI_ON: value } });
+    assert.equal(got, own && on ? 'oracle-flex' : 'ubuntu-24.04', `${what}, CI_ON ${JSON.stringify(value)}`);
+  }
+});
+
+test('workflows: the probe is always hosted and keeps the name its caller looks for; the server tests pin their actions, keep no credentials and only read', () => {
+  const probe = workflow('flex-probe.yml');
+  assert.match(probe, /^name: flex-probe\nrun-name: flex-probe \$\{\{ inputs\.nonce \}\}\non:\n  workflow_dispatch:\n    inputs:\n      nonce:\n/m);
+  assert.deepEqual([...probe.matchAll(/runs-on: (.*)/g)].map((m) => m[1]), ['ubuntu-24.04']);
+  assert.match(probe, /^permissions: \{\}$/m);
+  const tests = workflow('server-tests.yml');
+  const uses = [...tests.matchAll(/uses: (.*)/g)].map((m) => m[1]);
+  assert.equal(uses.length, 2);
+  for (const u of uses) assert.match(u, /^actions\/[a-z-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
+  assert.match(tests, /actions\/checkout@.*\n        with:\n          persist-credentials: false\n/);
+  assert.match(tests, /^permissions:\n  contents: read\n\n/m);
+});
